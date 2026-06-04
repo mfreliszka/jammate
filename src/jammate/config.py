@@ -560,3 +560,457 @@ class RiffConfig(BaseModel):
         if self.rhythm_weight + self.pitch_weight + self.root_weight <= 0.0:
             raise ValueError("at least one similarity weight must be positive")
         return self
+
+
+class BeatClockConfig(BaseModel):
+    """The internal musical clock and its phase-locked loop."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    meter: MeterName = Field(
+        default="4/4",
+        description="Time signature / meter ('4/4', '3/4', or '6/8').",
+    )
+    beats_per_bar: int = Field(
+        default=4,
+        ge=1,
+        le=16,
+        description="Beats per bar (4 for 4/4, 3 for 3/4, 6 for 6/8).",
+    )
+    phase_correction_gain: float = Field(
+        default=0.25,
+        gt=0.0,
+        le=1.0,
+        description="Fraction of an onset's timing error applied to the clock anchor.",
+    )
+    max_phase_correction_seconds: float = Field(
+        default=0.008,
+        gt=0.0,
+        description=(
+            "Maximum phase correction applied from a single onset (< 10 ms hop so beat progress "
+            "never steps backwards)."
+        ),
+    )
+    tempo_smoothing: float = Field(
+        default=0.3,
+        gt=0.0,
+        le=1.0,
+        description="Fraction of the way the clock's BPM moves toward a new locked estimate.",
+    )
+    alignment_tolerance_seconds: float = Field(
+        default=0.03,
+        gt=0.0,
+        description="Timing tolerance when scoring downbeat candidates from recent onsets.",
+    )
+    reanchor_error_beats: float = Field(
+        default=0.35,
+        gt=0.1,
+        lt=0.5,
+        description="Beat phase error above which an onset counts toward a persistent re-anchor.",
+    )
+    reanchor_onsets: int = Field(
+        default=6,
+        ge=2,
+        description="Consecutive large-error onsets required before re-anchoring the clock.",
+    )
+    reanchor_seconds: float = Field(
+        default=1.5,
+        gt=0.0,
+        description="Minimum duration of persistent large phase error before re-anchoring.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_meter_and_beats_per_bar(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        copied = dict(data)
+        if "meter" in copied and "beats_per_bar" not in copied:
+            meter = copied["meter"]
+            if meter in METER_BEATS_PER_BAR:
+                copied["beats_per_bar"] = METER_BEATS_PER_BAR[meter]
+        elif "beats_per_bar" in copied and "meter" not in copied:
+            bpb = copied["beats_per_bar"]
+            if bpb == 3:
+                copied["meter"] = "3/4"
+            elif bpb == 6:
+                copied["meter"] = "6/8"
+            elif bpb == 4:
+                copied["meter"] = "4/4"
+        return copied
+
+
+class DrumConfig(BaseModel):
+    """Drum sampler, pattern library, scheduler and decision settings."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kit_dir: Path = Field(
+        default=DEFAULT_KIT_DIR, description="Directory containing the kit WAV files."
+    )
+    max_voices: int = Field(
+        default=16, ge=1, le=64, description="Preallocated voice pool size in the drum sampler."
+    )
+    event_ring_capacity: int = Field(
+        default=256,
+        ge=16,
+        description="Capacity of the scheduled drum event ring between scheduler and callback.",
+    )
+    style: StyleFamily = Field(default="rock", description="Active drum pattern family.")
+    lookahead_seconds: float = Field(
+        default=0.10,
+        gt=0.0,
+        le=1.0,
+        description="Look-ahead window for scheduling future drum hits into the ring.",
+    )
+    scheduler_interval_seconds: float = Field(
+        default=0.005,
+        gt=0.0,
+        le=0.1,
+        description="Wake interval of the drum scheduler worker thread.",
+    )
+    blues_swing: float = Field(
+        default=1.0 / 3.0,
+        ge=0.0,
+        le=0.5,
+        description="Swing amount for the blues pattern family (1/3 = triplet shuffle).",
+    )
+    entry_tempo_confidence: float = Field(
+        default=0.6,
+        ge=0.0,
+        le=1.0,
+        description="Minimum tempo confidence required once locked before drums enter.",
+    )
+    low_mid_intensity_threshold: float = Field(
+        default=0.35,
+        gt=0.0,
+        lt=1.0,
+        description="Intensity threshold between low and mid pattern tiers.",
+    )
+    mid_high_intensity_threshold: float = Field(
+        default=0.75,
+        gt=0.0,
+        lt=1.0,
+        description="Intensity threshold between mid and high pattern tiers.",
+    )
+    intensity_hysteresis: float = Field(
+        default=0.05,
+        ge=0.0,
+        lt=0.25,
+        description="Hysteresis deadband around each intensity tier boundary.",
+    )
+    fill_every_bars: int = Field(
+        default=8, ge=1, description="Play a 1-bar drum fill every Nth bar while playing."
+    )
+    silence_hold_bars: float = Field(
+        default=0.75,
+        gt=0.0,
+        description="Bars of silence before the drummer drops to a lighter holding groove.",
+    )
+    silence_stop_bars: float = Field(
+        default=1.5,
+        gt=0.0,
+        description="Bars of silence before the drummer stops playing.",
+    )
+    timing_offset_seconds: float = Field(
+        default=0.0,
+        ge=-0.1,
+        le=0.1,
+        description="Signed offset (s) applied to scheduled drum hit frames for feel tuning.",
+    )
+    adaptive_accents_enabled: bool = Field(
+        default=True,
+        description="Lock kick and hat patterns to recurring player onset accents.",
+    )
+    accent_lock_threshold: float = Field(
+        default=0.65,
+        gt=0.0,
+        le=1.0,
+        description="Normalized 16-step accent score required to lock a kick hit.",
+    )
+    accent_window_bars: int = Field(
+        default=4,
+        ge=1,
+        le=16,
+        description="Number of recent bars accumulated by AccentTracker.",
+    )
+    accent_decay: float = Field(
+        default=0.70,
+        gt=0.0,
+        le=1.0,
+        description="Exponential bar-to-bar decay factor for AccentTracker.",
+    )
+    kick_min_step_gap: int = Field(
+        default=2,
+        ge=1,
+        le=8,
+        description="Minimum 16th-step distance between adaptive kicks to prevent machine-gunning.",
+    )
+    humanize_enabled: bool = Field(
+        default=True,
+        description="Apply deterministic microtiming, velocity shaping, and ghost notes.",
+    )
+    humanize_timing_ms: float = Field(
+        default=4.0,
+        ge=0.0,
+        le=20.0,
+        description="Max microtiming offset in ms (±humanize_timing_ms, 0 on beat 1).",
+    )
+    humanize_velocity_variation: float = Field(
+        default=0.06,
+        ge=0.0,
+        le=0.25,
+        description="Max deterministic per-hit velocity variation (±humanize_velocity_variation).",
+    )
+
+    @model_validator(mode="after")
+    def _check_thresholds(self) -> Self:
+        if (
+            self.low_mid_intensity_threshold + self.intensity_hysteresis
+            >= self.mid_high_intensity_threshold - self.intensity_hysteresis
+        ):
+            raise ValueError("intensity tier thresholds overlap after hysteresis")
+        if self.silence_hold_bars >= self.silence_stop_bars:
+            raise ValueError("silence_hold_bars must be less than silence_stop_bars")
+        return self
+
+
+class AccompanimentConfig(BaseModel):
+    """Generative AI accompaniment settings."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: bool = Field(
+        default=False,
+        description="Enable accompaniment (uses configured backend when True, Null when False).",
+    )
+    backend: AccompanimentBackend = Field(
+        default="hybrid",
+        description=(
+            "Accompaniment engine backend: 'hybrid' (BeatClock-locked physical-modeling groove + "
+            "Magenta RT2 texture, falling back to 'groove' when MRT2 weights are missing), "
+            "'groove' (pure zero-setup physical-modeling groove), or 'mrt2' (pure neural codec)."
+        ),
+    )
+    model_size: ModelSize = Field(
+        default="mrt2_small",
+        description=(
+            "Magenta RealTime 2 MLX model size: mrt2_small (low quality/fast) "
+            "or mrt2_base (high quality)."
+        ),
+    )
+    style: StyleFamily = Field(
+        default="rock",
+        description="Initial style family for AI accompaniment.",
+    )
+    instrument: Instrument = Field(
+        default="guitar",
+        description=(
+            "Player instrument ('guitar' -> AI plays bass; 'bass' -> AI plays rhythm guitar)."
+        ),
+    )
+    follow_improvise: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description="Product control from 0.0 (Follow closely) to 1.0 (Improvise freely).",
+    )
+    ring_capacity_seconds: float = Field(
+        default=2.0,
+        gt=0.1,
+        le=10.0,
+        description="Capacity of the 48 kHz stereo AI output ring buffer in seconds.",
+    )
+    target_lead_seconds: float = Field(
+        default=0.32,
+        gt=0.04,
+        le=2.0,
+        description="Target lead buffer (s) maintained by the AI generation worker.",
+    )
+    chunk_frames: int = Field(
+        default=4,
+        ge=1,
+        le=25,
+        description="Number of 40 ms MRT2 frames (1920 samples each) per generate() call.",
+    )
+    drum_token: int = Field(
+        default=0,
+        ge=-1,
+        le=1,
+        description="DRUM_PIANOROLL token passed to MRT2 (0 = no drums, -1 = masked).",
+    )
+    entry_delay_bars: int = Field(
+        default=1,
+        ge=0,
+        le=8,
+        description="Bars after the drummer joins before AI accompaniment enters.",
+    )
+    silence_gate_bars: float = Field(
+        default=1.5,
+        gt=0.0,
+        description="Bars of player silence before AI accompaniment gates out.",
+    )
+
+    @model_validator(mode="after")
+    def _check_lead_fits_capacity(self) -> Self:
+        if self.target_lead_seconds >= self.ring_capacity_seconds:
+            raise ValueError("target_lead_seconds must be less than ring_capacity_seconds")
+        return self
+
+
+class RecordingConfig(BaseModel):
+    """Master stereo and multi-track stem WAV recording settings."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: bool = Field(
+        default=False,
+        description="Start recording master stereo (or stem) output when the session starts.",
+    )
+    record_stems: bool = Field(
+        default=False,
+        description=(
+            "Write 4 frame-aligned WAV stems (`bass.wav`, `drums.wav`, `ai_guitar.wav`, "
+            "`master.wav`) inside a timestamped directory."
+        ),
+    )
+    output_dir: Path = Field(
+        default=DEFAULT_RECORDINGS_DIR,
+        description="Directory where recorded `YYYY-MM-DD_HH-MM-jam.wav` files are written.",
+    )
+    ring_capacity_seconds: float = Field(
+        default=4.0,
+        gt=0.2,
+        le=30.0,
+        description="Capacity of the bounded stereo recording ring buffer in seconds.",
+    )
+
+
+class MidiConfig(BaseModel):
+    """Optional MIDI keyboard input settings."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    input_device_name: str | None = Field(
+        default=None,
+        description="MIDI input port name or unique substring (None = disabled).",
+    )
+
+
+class UserPreferences(BaseModel):
+    """Persisted user settings saved in `~/Library/Application Support/JamMate/settings.json`."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    input_device_name: str | None = None
+    output_device_name: str | None = None
+    input_channel_index: int = Field(default=0, ge=-1, le=63)
+    midi_input_name: str | None = None
+    block_size_frames: int = Field(default=128, ge=32, le=4096)
+    instrument: Instrument = "bass"
+    style: StyleFamily = "rock"
+    ai_backend: AccompanimentBackend = "hybrid"
+    model_size: ModelSize = "mrt2_small"
+    meter: MeterName = "4/4"
+    drums_gain: float = Field(default=0.8, ge=0.0, le=4.0)
+    ai_gain: float = Field(default=0.7, ge=0.0, le=4.0)
+
+    @classmethod
+    def from_config(cls, config: "JamMateConfig") -> "UserPreferences":
+        return cls(
+            input_device_name=config.audio.input_device_name,
+            output_device_name=config.audio.output_device_name,
+            input_channel_index=config.audio.input_channel_index,
+            midi_input_name=config.midi.input_device_name,
+            block_size_frames=config.audio.block_size_frames,
+            instrument=config.analysis.instrument,
+            style=config.drums.style,
+            ai_backend=config.ai.backend,
+            model_size=config.ai.model_size,
+            meter=config.beat_clock.meter,
+            drums_gain=config.audio.drums_gain,
+            ai_gain=config.audio.ai_gain,
+        )
+
+    def apply_to_config(self, config: "JamMateConfig") -> "JamMateConfig":
+        """Apply persisted preferences onto `config`."""
+        fallback = max(self.block_size_frames, config.audio.fallback_block_size_frames)
+        audio = config.audio.model_copy(
+            update={
+                "input_device_name": self.input_device_name,
+                "output_device_name": self.output_device_name,
+                "input_channel_index": self.input_channel_index,
+                "block_size_frames": self.block_size_frames,
+                "fallback_block_size_frames": fallback,
+                "drums_gain": self.drums_gain,
+                "ai_gain": self.ai_gain,
+            }
+        )
+        midi = config.midi.model_copy(update={"input_device_name": self.midi_input_name})
+        analysis = config.analysis.model_copy(update={"instrument": self.instrument})
+        beat_clock = config.beat_clock.model_copy(
+            update={"meter": self.meter, "beats_per_bar": METER_BEATS_PER_BAR[self.meter]}
+        )
+        drums = config.drums.model_copy(update={"style": self.style})
+        ai = config.ai.model_copy(
+            update={
+                "backend": self.ai_backend,
+                "style": self.style,
+                "model_size": self.model_size,
+                "instrument": self.instrument,
+            }
+        )
+        return config.model_copy(
+            update={
+                "audio": audio,
+                "midi": midi,
+                "analysis": analysis,
+                "beat_clock": beat_clock,
+                "drums": drums,
+                "ai": ai,
+            }
+        )
+
+
+def load_preferences(path: Path = DEFAULT_PREFERENCES_PATH) -> UserPreferences:
+    """Load `UserPreferences` from `path`, returning defaults when missing or invalid."""
+    if not path.is_file():
+        return UserPreferences()
+    try:
+        return UserPreferences.model_validate_json(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("Failed to load preferences from %s (%s); using defaults.", path, exc)
+        return UserPreferences()
+
+
+def save_preferences(prefs: UserPreferences, path: Path = DEFAULT_PREFERENCES_PATH) -> None:
+    """Write `prefs` atomically as JSON to `path`."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_suffix(f"{path.suffix}.tmp")
+        tmp_path.write_text(prefs.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        tmp_path.replace(path)
+    except Exception as exc:
+        logger.warning("Failed to save preferences to %s: %s", path, exc)
+
+
+class JamMateConfig(BaseModel):
+    """Root configuration object passed to subsystems."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    audio: AudioConfig = Field(default_factory=AudioConfig)
+    midi: MidiConfig = Field(default_factory=MidiConfig)
+    analysis: AnalysisConfig = Field(default_factory=AnalysisConfig)
+    state: MusicalStateConfig = Field(default_factory=MusicalStateConfig)
+    riff: RiffConfig = Field(default_factory=RiffConfig)
+    beat_clock: BeatClockConfig = Field(default_factory=BeatClockConfig)
+    drums: DrumConfig = Field(default_factory=DrumConfig)
+    ai: AccompanimentConfig = Field(default_factory=AccompanimentConfig)
+    recording: RecordingConfig = Field(default_factory=RecordingConfig)
+
+    @model_validator(mode="after")
+    def _check_pitch_range_fits_sample_rate(self) -> Self:
+        if self.analysis.pitch_range_hz[1] >= self.audio.sample_rate_hz / 4:
+            raise ValueError("pitch_max_hz must be below a quarter of the sample rate")
+        return self
