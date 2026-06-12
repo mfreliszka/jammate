@@ -293,3 +293,237 @@ class BlockProcessor:
             mean_seconds=float(durations_ns.mean()) / 1e9,
             max_seconds=float(durations_ns.max()) / 1e9,
         )
+
+
+class AudioEngine:
+    """Owns the duplex stream: mono bass in, stereo out. Use from the main thread only.
+
+    Lifecycle: `start` opens the stream if needed and starts it, `stop` pauses it, and
+    `close` stops it and releases the devices. Also usable as a context manager that closes
+    on exit.
+    """
+
+    def __init__(
+        self,
+        config: AudioConfig,
+        input_device: AudioDevice,
+        output_device: AudioDevice,
+        *,
+        drum_sampler: BlockRenderSource | None = None,
+        ai_ring: RingBuffer | None = None,
+    ) -> None:
+        if (
+            not input_device.is_input
+            or config.input_channel_index >= input_device.max_input_channels
+        ):
+            req_ch = max(1, config.input_channel_index + 1)
+            raise ValueError(
+                f"Input channel {req_ch} requested, but "
+                f"{input_device.name!r} has {input_device.max_input_channels} input channel(s)."
+            )
+        if not output_device.is_output:
+            raise ValueError(f"{output_device.name!r} has no output channels.")
+
+        self._config = config
+        self._input_device = input_device
+        self._output_device = output_device
+        self.input_ring = RingBuffer(config.input_ring_capacity_frames, channels=1)
+        self.processor = BlockProcessor(
+            self.input_ring,
+            config.input_channel_index,
+            config.monitor_gain,
+            monitor_muted=config.monitor_muted,
+            drums_gain=config.drums_gain,
+            drums_muted=config.drums_muted,
+            drum_sampler=drum_sampler,
+            ai_gain=config.ai_gain,
+            ai_muted=config.ai_muted,
+            ai_ring=ai_ring,
+            soft_clip_threshold=config.soft_clip_threshold,
+        )
+        self._stream: sd.Stream | None = None
+        self.stream_info: StreamInfo | None = None
+
+    @classmethod
+    def from_config(
+        cls,
+        config: AudioConfig,
+        *,
+        drum_sampler: BlockRenderSource | None = None,
+        ai_ring: RingBuffer | None = None,
+    ) -> Self:
+        """Resolve the configured devices by name (None = system default) and build an engine."""
+        inventory = query_inventory()
+        input_device = resolve_device(inventory, "input", config.input_device_name)
+        output_device = resolve_device(inventory, "output", config.output_device_name)
+        return cls(
+            config,
+            input_device,
+            output_device,
+            drum_sampler=drum_sampler,
+            ai_ring=ai_ring,
+        )
+
+    @property
+    def is_running(self) -> bool:
+        return self._stream is not None and self._stream.active
+
+    def set_input_channel_index(self, channel_index: int) -> None:
+        if channel_index < -1:
+            raise ValueError("input_channel_index must be >= -1")
+        self.processor.input_channel_index = int(channel_index)
+
+    def set_monitor_gain(self, gain: float) -> None:
+        if not 0.0 <= gain <= 4.0:
+            raise ValueError("monitor gain must be between 0.0 and 4.0")
+        self.processor.monitor_gain = float(gain)
+
+    def set_monitor_muted(self, muted: bool) -> None:
+        self.processor.monitor_muted = bool(muted)
+
+    def set_drums_gain(self, gain: float) -> None:
+        if not 0.0 <= gain <= 4.0:
+            raise ValueError("drums gain must be between 0.0 and 4.0")
+        self.processor.drums_gain = float(gain)
+
+    def set_drums_muted(self, muted: bool) -> None:
+        self.processor.drums_muted = bool(muted)
+
+    def set_ai_gain(self, gain: float) -> None:
+        if not 0.0 <= gain <= 4.0:
+            raise ValueError("ai gain must be between 0.0 and 4.0")
+        self.processor.ai_gain = float(gain)
+
+    def set_ai_muted(self, muted: bool) -> None:
+        self.processor.ai_muted = bool(muted)
+
+    def start(self) -> StreamInfo:
+        if self._stream is None or self.stream_info is None:
+            self._stream, self.stream_info = self._open_stream()
+        if not self._stream.active:
+            settle_blocks = math.ceil(
+                STARTUP_SETTLE_SECONDS / self.stream_info.block_period_seconds
+            )
+            self.processor.begin_settling(settle_blocks)
+            self._stream.start()
+            logger.info("Audio stream started.")
+        return self.stream_info
+
+    def stop(self) -> None:
+        if self._stream is not None and self._stream.active:
+            self._stream.stop()
+            logger.info("Audio stream stopped. %s", self._format_counters())
+
+    def close(self) -> None:
+        if self._stream is None:
+            return
+        self.stop()
+        self._stream.close()
+        self._stream = None
+        logger.info("Audio stream closed; devices released.")
+
+    def stats(self) -> EngineStats:
+        processor = self.processor
+        return EngineStats(
+            frames_processed=processor.frames_processed,
+            blocks_processed=processor.blocks_processed,
+            input_overflows=processor.input_overflows,
+            output_underflows=processor.output_underflows,
+            startup_xruns=processor.startup_xruns,
+            callback_errors=processor.errors,
+            callback_timing=getattr(processor, "callback_timing", None) or processor.timing(),
+            ai_underruns=processor.ai_underruns,
+        )
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def _callback(
+        self, indata: np.ndarray, outdata: np.ndarray, frames: int, time_info: Any, status: Any
+    ) -> None:
+        if status:
+            self.processor.process(indata, outdata, status.input_overflow, status.output_underflow)
+        else:
+            self.processor.process(indata, outdata)
+
+    def _open_stream(self) -> tuple[sd.Stream, StreamInfo]:
+        config = self._config
+        if config.input_channel_index < 0:
+            input_channels = max(1, min(8, self._input_device.max_input_channels))
+        else:
+            input_channels = config.input_channel_index + 1
+        output_channels = min(MAX_OUTPUT_CHANNELS, self._output_device.max_output_channels)
+        block_sizes = dict.fromkeys((config.block_size_frames, config.fallback_block_size_frames))
+
+        last_error: Exception | None = None
+        for block_size in block_sizes:
+            try:
+                stream = sd.Stream(
+                    device=(self._input_device.index, self._output_device.index),
+                    channels=(input_channels, output_channels),
+                    samplerate=config.sample_rate_hz,
+                    blocksize=block_size,
+                    dtype="float32",
+                    latency="low",
+                    callback=self._callback,
+                )
+            except sd.PortAudioError as exc:
+                logger.warning(
+                    "Could not open the stream with %d-frame blocks: %s", block_size, exc
+                )
+                last_error = exc
+                continue
+
+            input_latency, output_latency = stream.latency
+            info = StreamInfo(
+                sample_rate_hz=round(stream.samplerate),
+                block_size_frames=stream.blocksize,
+                input_channels=input_channels,
+                output_channels=output_channels,
+                input_latency_seconds=float(input_latency),
+                output_latency_seconds=float(output_latency),
+            )
+            if info.sample_rate_hz != config.sample_rate_hz:
+                # Never change the sample rate silently.
+                stream.close()
+                raise AudioEngineError(
+                    f"Stream runs at {info.sample_rate_hz} Hz, expected {config.sample_rate_hz} Hz."
+                )
+            ch_desc = (
+                f"all ({input_channels} ch)"
+                if config.input_channel_index < 0
+                else str(config.input_channel_index + 1)
+            )
+            logger.info(
+                "Audio stream opened: in %r channel %s, out %r (%d ch), %d Hz, %d-frame blocks, "
+                "latency in %.1f ms / out %.1f ms.",
+                self._input_device.name,
+                ch_desc,
+                self._output_device.name,
+                output_channels,
+                info.sample_rate_hz,
+                info.block_size_frames,
+                info.input_latency_seconds * 1000,
+                info.output_latency_seconds * 1000,
+            )
+            return stream, info
+
+        raise AudioEngineError(
+            f"Could not open the audio stream with block sizes {list(block_sizes)}."
+        ) from last_error
+
+    def _format_counters(self) -> str:
+        stats = self.stats()
+        return (
+            f"{stats.blocks_processed} blocks, {stats.input_overflows} input overflows, "
+            f"{stats.output_underflows} output underflows, {stats.startup_xruns} start-up xruns, "
+            f"{stats.callback_errors} callback errors"
+        )
