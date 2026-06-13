@@ -200,3 +200,163 @@ def test_start_opens_duplex_stream_with_configured_settings(fake_stream: type[Fa
     assert info.block_size_frames == 128
     assert info.input_latency_seconds == pytest.approx(0.016)
     assert info.block_period_seconds == pytest.approx(128 / 48_000)
+
+
+def test_start_falls_back_to_larger_block_size(fake_stream: type[FakeStream]) -> None:
+    fake_stream.reject_block_sizes = frozenset({128})
+    engine = AudioEngine(AudioConfig(), INPUT_DEVICE, OUTPUT_DEVICE)
+
+    assert engine.start().block_size_frames == 256
+
+
+def test_start_fails_when_no_block_size_works(fake_stream: type[FakeStream]) -> None:
+    fake_stream.reject_block_sizes = frozenset({128, 256})
+    engine = AudioEngine(AudioConfig(), INPUT_DEVICE, OUTPUT_DEVICE)
+
+    with pytest.raises(AudioEngineError, match=r"block sizes \[128, 256\]"):
+        engine.start()
+
+
+def test_start_refuses_a_different_sample_rate(fake_stream: type[FakeStream]) -> None:
+    fake_stream.actual_sample_rate_hz = 44_100.0
+    engine = AudioEngine(AudioConfig(), INPUT_DEVICE, OUTPUT_DEVICE)
+
+    with pytest.raises(AudioEngineError, match="44100 Hz"):
+        engine.start()
+    assert fake_stream.instances[0].closed
+
+
+def test_stop_close_and_restart_lifecycle(fake_stream: type[FakeStream]) -> None:
+    engine = AudioEngine(AudioConfig(), INPUT_DEVICE, OUTPUT_DEVICE)
+    engine.start()
+
+    engine.stop()
+    assert not engine.is_running
+    engine.start()
+    assert len(fake_stream.instances) == 1  # resumed, not reopened
+
+    engine.close()
+    engine.close()  # idempotent
+    assert fake_stream.instances[0].closed
+    assert not engine.is_running
+
+
+def test_context_manager_closes_stream(fake_stream: type[FakeStream]) -> None:
+    with AudioEngine(AudioConfig(), INPUT_DEVICE, OUTPUT_DEVICE) as engine:
+        engine.start()
+
+    assert fake_stream.instances[0].closed
+
+
+def test_set_monitor_drums_and_ai_gains_and_mutes() -> None:
+    engine = AudioEngine(AudioConfig(), INPUT_DEVICE, OUTPUT_DEVICE)
+
+    engine.set_monitor_gain(0.5)
+    engine.set_monitor_muted(True)
+    engine.set_drums_gain(1.2)
+    engine.set_drums_muted(True)
+    engine.set_ai_gain(0.9)
+    engine.set_ai_muted(True)
+
+    assert engine.processor.monitor_gain == 0.5
+    assert engine.processor.monitor_muted is True
+    assert engine.processor.drums_gain == 1.2
+    assert engine.processor.drums_muted is True
+    assert engine.processor.ai_gain == 0.9
+    assert engine.processor.ai_muted is True
+
+    with pytest.raises(ValueError):
+        engine.set_monitor_gain(5.0)
+    with pytest.raises(ValueError):
+        engine.set_drums_gain(-0.1)
+    with pytest.raises(ValueError):
+        engine.set_ai_gain(4.1)
+
+
+class OverflowStatus:
+    """Mimics `sd.CallbackFlags` with only `input_overflow` set."""
+
+    input_overflow = True
+    output_underflow = False
+
+    def __bool__(self) -> bool:
+        return True
+
+
+def test_callback_forwards_status_flags(fake_stream: type[FakeStream]) -> None:
+    engine = AudioEngine(AudioConfig(), INPUT_DEVICE, OUTPUT_DEVICE)
+    outdata = np.zeros((BLOCK, 2), dtype=np.float32)
+
+    engine._callback(_two_channel_block()[:, :1], outdata, BLOCK, None, OverflowStatus())
+
+    stats = engine.stats()
+    assert stats.input_overflows == 1
+    assert stats.output_underflows == 0
+    assert stats.frames_processed == BLOCK
+
+
+def test_each_start_opens_a_settling_window(fake_stream: type[FakeStream]) -> None:
+    engine = AudioEngine(AudioConfig(), INPUT_DEVICE, OUTPUT_DEVICE)
+    indata = _two_channel_block()[:, :1]
+    outdata = np.zeros((BLOCK, 2), dtype=np.float32)
+    settle_blocks = 19  # ceil(50 ms / (128 / 48 kHz))
+
+    engine.start()
+    engine._callback(indata, outdata, BLOCK, None, OverflowStatus())
+    for _ in range(settle_blocks - 1):
+        engine._callback(indata, outdata, BLOCK, None, None)
+    engine._callback(indata, outdata, BLOCK, None, OverflowStatus())
+    engine.stop()
+    engine.start()
+    engine._callback(indata, outdata, BLOCK, None, OverflowStatus())
+
+    stats = engine.stats()
+    assert stats.startup_xruns == 2
+    assert stats.input_overflows == 1
+
+
+def test_from_config_resolves_devices_by_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    inventory = DeviceInventory(
+        devices=(make_device(5, "MacBook Pro Microphone", 1, 0), OUTPUT_DEVICE, INPUT_DEVICE),
+        default_input_index=5,
+        default_output_index=0,
+    )
+    monkeypatch.setattr(engine_module, "query_inventory", lambda: inventory)
+
+    engine = AudioEngine.from_config(AudioConfig(input_device_name="usb"))
+
+    assert engine._input_device == INPUT_DEVICE
+    assert engine._output_device == OUTPUT_DEVICE
+
+
+def test_from_config_propagates_resolution_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    inventory = DeviceInventory((OUTPUT_DEVICE, INPUT_DEVICE), None, None)
+    monkeypatch.setattr(engine_module, "query_inventory", lambda: inventory)
+
+    with pytest.raises(DeviceNotFoundError):
+        AudioEngine.from_config(AudioConfig(input_device_name="Behringer"))
+
+
+def test_input_channel_sum_all_channels_and_engine_stream_channels(
+    fake_stream: type[FakeStream],
+) -> None:
+    ring = RingBuffer(1024)
+    processor = BlockProcessor(ring, input_channel_index=-1, monitor_gain=0.5)
+    indata = _two_channel_block()
+    outdata = np.zeros((BLOCK, 2), dtype=np.float32)
+
+    processor.process(indata, outdata)
+    ring_out = np.zeros((BLOCK, 1), dtype=np.float32)
+    ring.read(ring_out)
+
+    expected_sum = indata[:, 0] + indata[:, 1]
+    np.testing.assert_allclose(ring_out[:, 0], expected_sum, atol=1e-6)
+    np.testing.assert_allclose(outdata[:, 0], expected_sum * 0.5, atol=1e-6)
+    np.testing.assert_allclose(outdata[:, 1], expected_sum * 0.5, atol=1e-6)
+
+    engine = AudioEngine(AudioConfig(input_channel_index=-1), INPUT_DEVICE, OUTPUT_DEVICE)
+    info = engine.start()
+    assert info.input_channels == INPUT_DEVICE.max_input_channels
+    assert fake_stream.instances[0].kwargs["channels"] == (INPUT_DEVICE.max_input_channels, 2)
+    engine.set_input_channel_index(1)
+    assert engine.processor.input_channel_index == 1
