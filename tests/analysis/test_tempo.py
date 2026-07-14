@@ -221,3 +221,177 @@ def test_one_unusual_note_does_not_move_the_tempo() -> None:
     assert disturbed.state.locked and _unlocks(updates) == 0
     assert clean.state.bpm is not None and disturbed.state.bpm is not None
     assert abs(disturbed.state.bpm - clean.state.bpm) < 0.3
+
+
+def test_half_time_feel_keeps_the_locked_tempo() -> None:
+    eighths = onset_times(120, "x" * 8, bars=4, jitter_seconds=0.015, start_seconds=1.0, seed=5)
+    half_notes = onset_times(
+        120, "x...x...", bars=8, jitter_seconds=0.015, start_seconds=eighths[-1] + 0.25, seed=6
+    )
+
+    tracker, updates = _track(np.concatenate([eighths, half_notes]))
+
+    assert _unlocks(updates) == 0
+    assert tracker.state.locked
+    assert tracker.state.bpm == pytest.approx(120.0, abs=1.0)  # not 60
+
+
+def test_slow_drift_is_followed_without_unlocking() -> None:
+    # 8th notes from 92 to 98 BPM over a minute.
+    rng = np.random.default_rng(7)
+    times, now = [], 1.0
+    while now < 61.0:
+        times.append(now + rng.normal(0.0, 0.015))
+        now += 60.0 / (92.0 + 6.0 * (now - 1.0) / 60.0) / 2
+    tracker, updates = _track(np.array(times))
+
+    assert _unlocks(updates) == 0
+    assert tracker.state.locked
+    assert tracker.state.bpm == pytest.approx(98.0, abs=1.0)
+
+
+def test_a_new_tempo_unlocks_then_locks_again() -> None:
+    first = onset_times(92, "x" * 8, bars=8, jitter_seconds=0.015, start_seconds=1.0, seed=8)
+    change_seconds = first[-1] + 60.0 / 110.0 / 2
+    second = onset_times(
+        110, "x" * 8, bars=10, jitter_seconds=0.015, start_seconds=change_seconds, seed=9
+    )
+
+    tracker, updates = _track(np.concatenate([first, second]))
+
+    after = [update for update in updates if update.timestamp_seconds > change_seconds]
+    unlock_index = next(i for i, update in enumerate(after) if not update.locked)
+    unlock = after[unlock_index]
+    relock = _first_lock(after[unlock_index:])
+    # Sustained disagreement only: the old tempo holds for `unlock_seconds` at least.
+    assert unlock.timestamp_seconds - change_seconds >= TEMPO.unlock_seconds
+    assert relock.timestamp_seconds - change_seconds < 12.0
+    assert relock.bpm == pytest.approx(110.0, abs=1.0)
+    assert tracker.state.locked and tracker.state.bpm == pytest.approx(110.0, abs=1.0)
+
+
+def test_silence_keeps_the_lock() -> None:
+    before = onset_times(100, "x" * 8, bars=6, jitter_seconds=0.01, start_seconds=1.0, seed=10)
+    after = onset_times(
+        100, "x" * 8, bars=4, jitter_seconds=0.01, start_seconds=before[-1] + 30.0, seed=11
+    )
+
+    tracker, updates = _track(np.concatenate([before, after]))
+
+    assert _unlocks(updates) == 0
+    assert tracker.state.locked
+    assert tracker.state.bpm == pytest.approx(100.0, abs=1.0)
+
+
+def test_sparse_onsets_give_no_tempo() -> None:
+    tracker, updates = _track(1.0 + 2.5 * np.arange(10))
+
+    assert updates == []
+    assert tracker.state.bpm is None
+    assert not tracker.state.locked
+
+
+def test_random_onsets_rarely_lock_and_keep_a_low_confidence() -> None:
+    locks, confidences = 0, []
+    for seed in range(10):
+        times = np.sort(np.random.default_rng(seed).uniform(1.0, 21.0, 80))  # 4 per second
+        tracker, updates = _track(times)
+        locks += any(update.locked for update in updates)
+        confidences.append(tracker.state.confidence)
+
+    assert locks <= 1
+    assert float(np.mean(confidences)) < 0.3
+
+
+def test_updates_come_only_with_a_change() -> None:
+    onsets = onset_times(100, "x" * 8, bars=10, jitter_seconds=0.01, start_seconds=1.0, seed=12)
+
+    _, updates = _track(onsets)
+
+    for previous, update in itertools.pairwise(updates):
+        assert previous.bpm is not None and update.bpm is not None
+        assert (
+            update.locked != previous.locked
+            or abs(update.bpm - previous.bpm) >= TEMPO.report_bpm_step
+            or abs(update.confidence - previous.confidence) >= TEMPO.report_confidence_step
+        )
+    # Each update is stamped with the hop that produced it, one hop after its onset.
+    onset_frames = {seconds_to_frames(t, SR) + HOP for t in onsets}
+    assert all(update.frame_index in onset_frames for update in updates)
+
+
+def test_a_hop_without_an_onset_changes_nothing() -> None:
+    tracker = TempoTracker(CONFIG, SR)
+
+    assert tracker.update(None, 48_000) is None
+    assert tracker.state.bpm is None
+
+
+def test_lock_settings_are_configurable() -> None:
+    onsets = onset_times(92, "x" * 8, bars=12, jitter_seconds=0.02, start_seconds=1.0, seed=1)
+    slow = CONFIG.model_copy(update={"tempo": TempoConfig(lock_seconds=6.0)})
+
+    _, default_updates = _track(onsets)
+    _, slow_updates = _track(onsets, slow)
+
+    assert (
+        _first_lock(slow_updates).timestamp_seconds
+        >= _first_lock(default_updates).timestamp_seconds + 2.0
+    )
+
+
+# --- end to end ----------------------------------------------------------------------------------
+
+
+def test_a_rendered_riff_locks_through_the_analysis_worker() -> None:
+    rendered = riff(
+        ["E2", "E2", "G2", "A2"],
+        bpm=104,
+        step_beats=0.5,
+        repeats=8,
+        lead_in_seconds=0.5,
+        harmonic_amplitudes=GUITAR_HARMONIC_AMPLITUDES,
+    )
+
+    events, _ = analyze_offline(rendered.samples, CONFIG, SR)
+
+    updates = [e.event for e in events if isinstance(e.event, TempoUpdate)]
+    assert _first_lock(updates).timestamp_seconds < 0.5 + 4.0
+    state = replay(e.event for e in events)
+    assert state.tempo_locked
+    assert state.bpm == pytest.approx(104.0, abs=0.5)
+
+
+@pytest.mark.parametrize(
+    ("name", "bpm", "first_note_seconds", "max_lock_seconds"),
+    [
+        ("guitar_riff_e2_g2_a2_92bpm.wav", 91.9, 2.67, 4.0),
+        ("guitar_riff_e2_g2_a2_120bpm.wav", 119.2, 1.22, 4.0),
+        # Strums: only about 55% detected, and 48 ms timing spread.
+        ("guitar_chords_e_g_a_100bpm.wav", 99.8, 1.15, 6.0),
+    ],
+)
+def test_recorded_riffs_lock_at_their_tempo_and_hold_it(
+    name: str, bpm: float, first_note_seconds: float, max_lock_seconds: float
+) -> None:
+    samples, sample_rate_hz = sf.read(DATA / name, dtype="float32")
+    events, _ = analyze_offline(samples, CONFIG, sample_rate_hz)
+    updates = [e.event for e in events if isinstance(e.event, TempoUpdate)]
+    state = replay(e.event for e in events)
+
+    lock = _first_lock(updates)
+    assert lock.timestamp_seconds - first_note_seconds <= max_lock_seconds
+    locked_bpms = [u.bpm for u in updates if u.locked]
+    assert all(b is not None and abs(b - bpm) <= 1.5 for b in locked_bpms)
+    assert _unlocks(updates) == 0
+    assert state.tempo_locked
+    assert state.bpm == pytest.approx(bpm, abs=1.0)
+
+
+def test_held_notes_give_no_tempo() -> None:
+    samples, sample_rate_hz = sf.read(DATA / "guitar_open_strings.wav", dtype="float32")
+
+    events, _ = analyze_offline(samples, CONFIG, sample_rate_hz)
+
+    assert not any(isinstance(e.event, TempoUpdate) for e in events)
+    assert replay(e.event for e in events).bpm is None
