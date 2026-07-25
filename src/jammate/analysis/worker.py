@@ -270,3 +270,31 @@ class AnalysisWorker:
                 if self._errors == 1:
                     logger.exception("Analysis worker error (later errors are only counted).")
             self._stop_requested.wait(POLL_SECONDS)
+
+
+def analyze_offline(
+    samples: np.ndarray,
+    config: AnalysisConfig,
+    sample_rate_hz: int,
+    *,
+    block_frames: int = 128,
+    on_pitch_frame: Callable[[PitchFrame], None] | None = None,
+) -> tuple[list[EmittedEvent], AnalysisStats]:
+    """Run the live analysis path over mono `samples`: each block goes through a ring buffer to
+    an `AnalysisWorker`, exactly as the audio callback would deliver it, without threads."""
+    ring = RingBuffer(max(block_frames, config.hop_frames) * 4)
+    emitted: list[EmittedEvent] = []
+    worker = AnalysisWorker(
+        ring,
+        config,
+        sample_rate_hz,
+        on_event=lambda event: emitted.append(EmittedEvent(event, ring.frames_written)),
+        on_pitch_frame=on_pitch_frame,
+    )
+    block = np.zeros((block_frames, 1), dtype=np.float32)
+    for start in range(0, len(samples), block_frames):
+        chunk = samples[start : start + block_frames]
+        block[: len(chunk), 0] = chunk
+        ring.write(block[: len(chunk)])
+        worker.process_available()
+    return emitted, worker.stats()
