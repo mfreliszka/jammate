@@ -541,3 +541,25 @@ class BeatClock:
         self.last_correction_seconds = shift_seconds
         logger.info("BeatClock re-anchored by %+.1f ms.", shift_seconds * 1000.0)
         return shift_seconds
+
+
+def _beat_index_to_frame(beat_index: int, anchor_frame: float, fpb: float) -> SampleFrame:
+    return math.floor(anchor_frame + beat_index * fpb + 0.5)
+
+
+def _beat_index_at(frame_index: SampleFrame, anchor_frame: float, fpb: float) -> int:
+    beat_index = math.floor((frame_index - anchor_frame) / fpb)
+    if frame_index >= _beat_index_to_frame(beat_index + 1, anchor_frame, fpb):
+        beat_index += 1
+    elif frame_index < _beat_index_to_frame(beat_index, anchor_frame, fpb):
+        beat_index -= 1
+    return beat_index
+
+
+def _check_clock_params(bpm: float, sample_rate_hz: int, beats_per_bar: int) -> None:
+    if not (math.isfinite(bpm) and bpm > 0):
+        raise ValueError(f"bpm must be positive, got {bpm}")
+    if sample_rate_hz <= 0:
+        raise ValueError(f"sample_rate_hz must be positive, got {sample_rate_hz}")
+    if beats_per_bar < 1:
+        raise ValueError(f"beats_per_bar must be >= 1, got {beats_per_bar}")
