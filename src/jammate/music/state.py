@@ -379,3 +379,19 @@ class MusicalStateManager:
                 "MusicalStateManager has a single writer thread; "
                 f"{threading.current_thread().name!r} is not it."
             )
+
+
+def replay(
+    events: Iterable[MusicalEvent],
+    config: MusicalStateConfig | None = None,
+    *,
+    beat_clock: BeatClock | None = None,
+) -> MusicalState:
+    """The state after applying `events` in order: for offline tools and tests."""
+    manager = MusicalStateManager(config or MusicalStateConfig())
+    for event in events:
+        manager.apply(event)
+        if beat_clock is not None:
+            beat_clock.handle_event(event)
+            manager.update_beat(event.frame_index, beat_clock.position_at(event.frame_index))
+    return manager.snapshot
