@@ -462,3 +462,331 @@ def step_to_frame(
         sample_rate_hz=clock.sample_rate_hz,
         beats_per_bar=clock.beats_per_bar,
     )
+
+
+class DrumStepScheduler:
+    """Deterministic look-ahead step scheduler.
+
+    Tracks `_last_scheduled_step` so every grid step is evaluated and pushed into `event_ring` at
+    most once, even when BeatClock shifts phase or adapts BPM mid-bar.
+    """
+
+    def __init__(
+        self,
+        event_ring: DrumEventRing,
+        *,
+        humanizer: Humanizer | None = None,
+    ) -> None:
+        self._ring = event_ring
+        self._humanizer = humanizer
+        self._last_scheduled_step: int | None = None
+        self._last_pushed_frame: int | None = None
+        self._last_steps_per_bar: int | None = None
+        self.events_scheduled = 0
+
+    @property
+    def last_scheduled_step(self) -> int | None:
+        return self._last_scheduled_step
+
+    def reset(self) -> None:
+        """Clear step cursor when the clock stops or the drummer stops."""
+        self._last_scheduled_step = None
+        self._last_pushed_frame = None
+        self._last_steps_per_bar = None
+
+    def schedule_window(
+        self,
+        current_frame: SampleFrame,
+        lookahead_frames: int,
+        clock: BeatClockSnapshot,
+        pattern_for_bar: Callable[[int], DrumPattern | None],
+        *,
+        crash_on_bars: frozenset[int] = frozenset(),
+        timing_offset_frames: int = 0,
+        start_step: int | None = None,
+        humanizer: Humanizer | None = None,
+    ) -> list[DrumEvent]:
+        """Schedule all unscheduled steps in `[current_frame, current_frame + lookahead_frames)`."""
+        if lookahead_frames <= 0:
+            return []
+        window_end = current_frame + lookahead_frames
+        active_humanizer = self._humanizer if humanizer is None else humanizer
+        steps_per_bar = steps_per_bar_for_beats(clock.beats_per_bar)
+        if self._last_steps_per_bar is not None and self._last_steps_per_bar != steps_per_bar:
+            self._last_scheduled_step = None
+        self._last_steps_per_bar = steps_per_bar
+
+        if self._last_scheduled_step is None:
+            if start_step is not None:
+                next_step = max(0, start_step)
+            else:
+                next_step = self._first_step_at_or_after(
+                    current_frame, clock, pattern_for_bar, timing_offset_frames
+                )
+        else:
+            next_step = self._last_scheduled_step + 1
+            if start_step is not None and start_step > next_step:
+                next_step = start_step
+            # If the clock re-anchored far ahead, don't burst-schedule bars from the distant past.
+            earliest_valid = current_frame - max(lookahead_frames * 2, round(clock.frames_per_beat))
+            probe_frame = step_to_frame(next_step, clock) + timing_offset_frames
+            if probe_frame < earliest_valid:
+                next_step = self._first_step_at_or_after(
+                    current_frame, clock, pattern_for_bar, timing_offset_frames
+                )
+
+        scheduled: list[DrumEvent] = []
+        k = next_step
+        while True:
+            bar = k // steps_per_bar + 1
+            step_in_bar = k % steps_per_bar
+            pattern = pattern_for_bar(bar)
+            swing = pattern.swing if pattern is not None else 0.0
+            raw_frame = step_to_frame(k, clock, swing=swing) + timing_offset_frames
+            if raw_frame >= window_end:
+                break
+
+            self._last_scheduled_step = k
+            if pattern is not None:
+                step_hits: list[StepHit] = []
+                hits = pattern.steps[step_in_bar % len(pattern.steps)]
+                if step_in_bar == 0 and bar in crash_on_bars:
+                    has_crash = any(hit.piece == DrumPiece.CRASH for hit in hits)
+                    if not has_crash:
+                        step_hits.append(StepHit(DrumPiece.CRASH, 0.90))
+                step_hits.extend(hits)
+
+                if active_humanizer is not None and active_humanizer.enabled:
+                    is_fill = pattern.name in (
+                        "fill_simple",
+                        "fill_simple_12",
+                    ) or pattern.name.endswith("_fill")
+                    humanized = active_humanizer.humanize_step(
+                        tuple(step_hits),
+                        bar_index=bar - 1,
+                        step_index=step_in_bar,
+                        tier=pattern.tier,
+                        is_fill=is_fill,
+                    )
+                    candidate_events = sorted(
+                        (
+                            max(current_frame, raw_frame + h.timing_offset_frames),
+                            int(h.piece),
+                            h.piece,
+                            h.velocity,
+                        )
+                        for h in humanized
+                    )
+                    for hit_frame, _order, piece, velocity in candidate_events:
+                        if (
+                            self._last_pushed_frame is not None
+                            and hit_frame < self._last_pushed_frame
+                        ):
+                            hit_frame = self._last_pushed_frame
+                        event = DrumEvent(hit_frame, piece, velocity)
+                        if self._ring.push(event.frame_index, event.piece, event.gain):
+                            self._last_pushed_frame = event.frame_index
+                            scheduled.append(event)
+                            self.events_scheduled += 1
+                else:
+                    target_frame = max(current_frame, raw_frame)
+                    if (
+                        self._last_pushed_frame is not None
+                        and target_frame < self._last_pushed_frame
+                    ):
+                        target_frame = self._last_pushed_frame
+                    for hit in step_hits:
+                        event = DrumEvent(target_frame, hit.piece, hit.velocity)
+                        if self._ring.push(event.frame_index, event.piece, event.gain):
+                            self._last_pushed_frame = event.frame_index
+                            scheduled.append(event)
+                            self.events_scheduled += 1
+            k += 1
+
+        return scheduled
+
+    def _first_step_at_or_after(
+        self,
+        current_frame: SampleFrame,
+        clock: BeatClockSnapshot,
+        pattern_for_bar: Callable[[int], DrumPattern | None],
+        timing_offset_frames: int,
+    ) -> int:
+        steps_per_bar = steps_per_bar_for_beats(clock.beats_per_bar)
+        pos = clock.position_at(max(0, current_frame - timing_offset_frames))
+        k = max(0, (pos.bar - 1) * steps_per_bar)
+        while True:
+            bar = k // steps_per_bar + 1
+            pattern = pattern_for_bar(bar)
+            swing = pattern.swing if pattern is not None else 0.0
+            if step_to_frame(k, clock, swing=swing) + timing_offset_frames >= current_frame:
+                return k
+            k += 1
+
+
+class DrumEngine:
+    """Look-ahead drum scheduler worker thread and decision owner.
+
+    Wakes every `scheduler_interval_seconds`, updates `DrummerController` from `MusicalState`,
+    and schedules upcoming drum hits into `event_ring` up to `lookahead_seconds` ahead of the
+    current stream frame. Can also be driven deterministically without a thread via
+    `schedule_available(current_frame)`.
+    """
+
+    def __init__(
+        self,
+        config: DrumConfig,
+        sample_rate_hz: int,
+        event_ring: DrumEventRing,
+        beat_clock: BeatClock,
+        state_provider: Callable[[], MusicalState],
+        frame_provider: Callable[[], SampleFrame],
+        *,
+        beats_per_bar: int = 4,
+        manual_bpm_active: bool = False,
+    ) -> None:
+        self._config = config
+        self._sample_rate_hz = sample_rate_hz
+        self._beat_clock = beat_clock
+        self._state_provider = state_provider
+        self._frame_provider = frame_provider
+        self.controller = DrummerController(
+            config,
+            beats_per_bar=beats_per_bar,
+            manual_bpm_active=manual_bpm_active,
+        )
+        self.humanizer = Humanizer(config, sample_rate_hz=sample_rate_hz)
+        self.scheduler = DrumStepScheduler(event_ring, humanizer=self.humanizer)
+        self._lookahead_frames = max(1, seconds_to_frames(config.lookahead_seconds, sample_rate_hz))
+        self._timing_offset_seconds = float(config.timing_offset_seconds)
+        self._timing_offset_frames = seconds_to_frames(self._timing_offset_seconds, sample_rate_hz)
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def accent_tracker(self) -> AccentTracker:
+        return self.controller.accent_tracker
+
+    def handle_event(self, event: MusicalEvent) -> None:
+        """Forward onset events to `AccentTracker` using the current `BeatClock` snapshot."""
+        self.controller.handle_event(event, self._beat_clock.snapshot)
+
+    def apply_directive(
+        self,
+        directive: BandDirective,
+        current_bar: int | None = None,
+    ) -> None:
+        """Forward a `BandDirective` from `BandDirector` to `DrummerController`."""
+        self.controller.apply_directive(directive, current_bar)
+
+    def set_beats_per_bar(self, beats_per_bar: int) -> None:
+        """Update meter beats per bar (`4`, `3`, or `6`)."""
+        self.controller.set_beats_per_bar(beats_per_bar)
+        self.scheduler.reset()
+
+    def set_manual_bpm_active(self, active: bool) -> None:
+        """Enable or disable manual BPM mode on `DrummerController`."""
+        self.controller.set_manual_bpm_active(active)
+
+    def reset_context(self) -> None:
+        """Reset drummer controller and step scheduler state."""
+        self.controller.reset()
+        self.scheduler.reset()
+
+    @property
+    def drummer_state(self) -> DrummerState:
+        return self.controller.state
+
+    @property
+    def style(self) -> StyleFamily:
+        return self.controller.style
+
+    def set_style(self, style: StyleFamily) -> None:
+        self.controller.set_style(style)
+
+    @property
+    def timing_offset_seconds(self) -> float:
+        return self._timing_offset_seconds
+
+    def set_timing_offset_seconds(self, offset_seconds: float) -> None:
+        if not -0.1 <= offset_seconds <= 0.1:
+            raise ValueError("timing_offset_seconds must be between -0.1 and 0.1")
+        self._timing_offset_seconds = float(offset_seconds)
+        self._timing_offset_frames = seconds_to_frames(
+            self._timing_offset_seconds, self._sample_rate_hz
+        )
+
+    @property
+    def tier(self) -> IntensityTier:
+        return self.controller.active_tier
+
+    def set_tier(self, tier: IntensityTier) -> None:
+        self.controller.set_tier(tier)
+
+    def current_pattern(self, bar: int = 1) -> DrumPattern:
+        swing = self._config.blues_swing if self.style == "blues" else None
+        base = get_pattern(
+            self.style,
+            self.tier,
+            swing=swing,
+            beats_per_bar=self.controller.beats_per_bar,
+        )
+        if self._config.adaptive_accents_enabled:
+            base = adapt_pattern_to_accents(base, self.controller.accent_profile, self._config)
+        if bar > 0 and bar % self.controller.fill_every_bars == 0:
+            return get_fill_pattern(
+                base,
+                swing=swing,
+                beats_per_bar=self.controller.beats_per_bar,
+            )
+        return base
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, name="jammate-drums", daemon=False)
+        self._thread.start()
+        logger.info(
+            "Drum scheduler started: style=%s, lookahead=%.0f ms.",
+            self.style,
+            self._config.lookahead_seconds * 1000,
+        )
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+            logger.info(
+                "Drum scheduler stopped (%d events scheduled).",
+                self.scheduler.events_scheduled,
+            )
+
+    def schedule_available(self, current_frame: SampleFrame | None = None) -> list[DrumEvent]:
+        """Run one decision + scheduling pass at `current_frame`."""
+        clock = self._beat_clock.snapshot
+        musical_state = self._state_provider()
+        self.controller.update(musical_state)
+        if clock is None or self.controller.state in (DrummerState.LISTENING, DrummerState.STOPPED):
+            self.scheduler.reset()
+            return []
+        frame = self._frame_provider() if current_frame is None else current_frame
+        return self.scheduler.schedule_window(
+            current_frame=frame,
+            lookahead_frames=self._lookahead_frames,
+            clock=clock,
+            pattern_for_bar=self.controller.pattern_for_bar,
+            crash_on_bars=self.controller.crash_bars,
+            timing_offset_frames=self._timing_offset_frames,
+        )
+
+    def _run(self) -> None:
+        interval = self._config.scheduler_interval_seconds
+        while not self._stop_event.is_set():
+            self.schedule_available()
+            self._stop_event.wait(interval)
