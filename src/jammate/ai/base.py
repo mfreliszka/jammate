@@ -298,3 +298,139 @@ class NoteTracker:
                     if 0 <= v < PIANOROLL_PITCHES:
                         roll[v] = token
         return roll
+
+
+class GuardedAccompaniment:
+    """Failure boundary around an `AccompanimentEngine`.
+
+    Catches any exception from the underlying adapter, logs it outside the audio callback, marks
+    `status = AccompanimentStatus.FAILED`, and stops forwarding calls so bass monitoring and drums
+    continue unaffected.
+    """
+
+    def __init__(self, inner: AccompanimentEngine) -> None:
+        self._inner = inner
+        self._failed = False
+        self._last_error: str | None = None
+
+    @property
+    def inner(self) -> AccompanimentEngine:
+        return self._inner
+
+    @property
+    def output_ring(self) -> RingBuffer | None:
+        if self._failed or self._inner.status == AccompanimentStatus.FAILED:
+            return None
+        return self._inner.output_ring
+
+    @property
+    def status(self) -> AccompanimentStatus:
+        if self._failed:
+            return AccompanimentStatus.FAILED
+        return self._inner.status
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error or self._inner.stats().last_error
+
+    def start(self) -> None:
+        if self._failed:
+            return
+        try:
+            self._inner.start()
+        except Exception as exc:
+            self._trip("start", exc)
+
+    def stop(self) -> None:
+        try:
+            self._inner.stop()
+        except Exception as exc:
+            self._trip("stop", exc)
+
+    def set_style(self, style: str) -> None:
+        if self._failed:
+            return
+        try:
+            self._inner.set_style(style)
+        except Exception as exc:
+            self._trip("set_style", exc)
+
+    def set_instrument(self, instrument: Instrument) -> None:
+        if self._failed:
+            return
+        set_inst = getattr(self._inner, "set_instrument", None)
+        if not callable(set_inst):
+            return
+        try:
+            set_inst(instrument)
+        except Exception as exc:
+            self._trip("set_instrument", exc)
+
+    def note_on(self, midi_note: MidiNote) -> None:
+        if self._failed:
+            return
+        try:
+            self._inner.note_on(midi_note)
+        except Exception as exc:
+            self._trip("note_on", exc)
+
+    def note_off(self, midi_note: MidiNote) -> None:
+        if self._failed:
+            return
+        try:
+            self._inner.note_off(midi_note)
+        except Exception as exc:
+            self._trip("note_off", exc)
+
+    def set_intensity(self, intensity: float) -> None:
+        if self._failed:
+            return
+        try:
+            self._inner.set_intensity(intensity)
+        except Exception as exc:
+            self._trip("set_intensity", exc)
+
+    def set_follow_improvise(self, follow_improvise: float) -> None:
+        if self._failed:
+            return
+        try:
+            self._inner.set_follow_improvise(follow_improvise)
+        except Exception as exc:
+            self._trip("set_follow_improvise", exc)
+
+    def stats(self) -> AccompanimentStats:
+        try:
+            inner_stats = self._inner.stats()
+        except Exception as exc:
+            self._trip("stats", exc)
+            return AccompanimentStats(
+                status=AccompanimentStatus.FAILED,
+                style="rock",
+                active_note=None,
+                intensity=0.0,
+                follow_improvise=0.5,
+                buffer_seconds=0.0,
+                ms_per_frame=0.0,
+                frames_generated=0,
+                last_error=self._last_error,
+            )
+        if self._failed:
+            return AccompanimentStats(
+                status=AccompanimentStatus.FAILED,
+                style=inner_stats.style,
+                active_note=inner_stats.active_note,
+                intensity=inner_stats.intensity,
+                follow_improvise=inner_stats.follow_improvise,
+                buffer_seconds=0.0,
+                ms_per_frame=inner_stats.ms_per_frame,
+                frames_generated=inner_stats.frames_generated,
+                last_error=self._last_error or inner_stats.last_error,
+            )
+        return inner_stats
+
+    def _trip(self, operation: str, exc: Exception) -> None:
+        self._failed = True
+        self._last_error = f"{type(exc).__name__}: {exc}"
+        logger.error("AI accompaniment failed during %s: %s", operation, self._last_error)
+        with contextlib.suppress(Exception):
+            self._inner.stop()
