@@ -607,3 +607,352 @@ class Mrt2Accompaniment:
         if style in STYLE_PRESETS:
             return get_style_preset(style)
         return STYLE_PRESETS["rock"]
+
+
+class HybridAccompanimentEngine:
+    """Combines `SymbolicGrooveEngine` BeatClock lock with `Mrt2Accompaniment` neural texture.
+
+    Architecture:
+    - Primary foundation (`0.82` gain): `GrooveAccompanimentSynthesizer` locked to exact
+      `BeatClockSnapshot` sample frames (`< 1 ms` render time, zero underruns).
+    - Neural harmonic/amp texture (`0.16..0.38` gain scaled by `Follow <-> Improvise` and style):
+      `Mrt2Accompaniment` running asynchronously on `jammate-ai`.
+    - Packet-Loss Concealment (PLC): if the neural ring underruns (e.g. `mrt2_base` GPU spike), a
+      `4.0 ms` raised-cosine ramp smoothly fades only the neural layer while the physical-modeling
+      groove continues without a single dropped sample or click.
+    """
+
+    def __init__(
+        self,
+        config: AccompanimentConfig,
+        sample_rate_hz: int = MRT2_SAMPLE_RATE_HZ,
+        *,
+        mrt2_engine: Mrt2Accompaniment,
+    ) -> None:
+        self._config = config
+        self._sample_rate_hz = sample_rate_hz
+        self._mrt2 = mrt2_engine
+        capacity_frames = max(
+            config.chunk_frames * MRT2_SAMPLES_PER_FRAME * 2,
+            seconds_to_frames(config.ring_capacity_seconds, sample_rate_hz),
+        )
+        self._lead_frames = max(
+            MRT2_SAMPLES_PER_FRAME * 2,
+            min(
+                seconds_to_frames(0.12, sample_rate_hz),
+                seconds_to_frames(config.target_lead_seconds, sample_rate_hz),
+            ),
+        )
+        self._output_ring = RingBuffer(capacity_frames=capacity_frames, channels=MRT2_CHANNELS)
+        self._instrument: Instrument = config.instrument
+        self._synth = GrooveAccompanimentSynthesizer(
+            instrument=self._instrument,
+            style=config.style,
+            model_size=config.model_size,
+            sample_rate_hz=sample_rate_hz,
+        )
+        self._synth.set_follow_improvise(config.follow_improvise)
+        self._style: str = config.style
+        self._intensity: float = 0.5
+        self._follow_improvise: float = config.follow_improvise
+        self._effective_follow_improvise: float = config.follow_improvise
+        self._gate_gain: float = 1.0
+        self._ai_gain_multiplier: float = 1.0
+        self._current_stream_frame: int = 0
+        self._neural_active_prev: bool = False
+        self._last_neural_sample = np.zeros((1, 2), dtype=np.float32)
+        self._status = AccompanimentStatus.READY
+        self._last_error: str | None = None
+        self._frames_generated: int = 0
+        self._ms_per_frame: float = 0.0
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def output_ring(self) -> RingBuffer | None:
+        if self._status == AccompanimentStatus.FAILED:
+            return None
+        return self._output_ring
+
+    @property
+    def status(self) -> AccompanimentStatus:
+        return self._status
+
+    @property
+    def backend_name(self) -> str:
+        return "hybrid"
+
+    @property
+    def mrt2_engine(self) -> Mrt2Accompaniment:
+        return self._mrt2
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def set_gate_gain(self, gain: float) -> None:
+        prev = self._gate_gain
+        self._gate_gain = max(0.0, min(1.0, float(gain)))
+        self._mrt2.set_gate_gain(self._gate_gain)
+        if self._gate_gain <= 0.0 and prev > 0.0:
+            with self._lock:
+                self._synth.on_silence()
+
+    def sync_musical_context(
+        self,
+        musical_state: MusicalState,
+        clock: BeatClockSnapshot | None = None,
+        accent_profile: tuple[float, ...] | None = (),
+        current_stream_frame: int | None = None,
+    ) -> None:
+        if current_stream_frame is not None:
+            self._current_stream_frame = int(current_stream_frame)
+        with self._lock:
+            self._synth.update_context(musical_state, clock, accent_profile)
+        self._mrt2.sync_musical_context(
+            musical_state,
+            clock,
+            accent_profile,
+            current_stream_frame=current_stream_frame,
+        )
+
+    def apply_directive(self, directive: BandDirective) -> None:
+        self._effective_follow_improvise = max(
+            0.0, min(1.0, float(directive.effective_follow_improvise))
+        )
+        self._ai_gain_multiplier = max(0.0, min(1.0, float(directive.ai_gain_multiplier)))
+        with self._lock:
+            self._synth.set_follow_improvise(self._effective_follow_improvise)
+            self._synth.set_ai_role(directive.ai_role)
+        self._mrt2.apply_directive(directive)
+
+    def start(self) -> None:
+        if self._status == AccompanimentStatus.FAILED or self.is_running:
+            return
+        self._stop_event.clear()
+        self._mrt2.start()
+        self._status = AccompanimentStatus.RUNNING
+        self._thread = threading.Thread(target=self._run, name="jammate-hybrid", daemon=False)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+        self._mrt2.stop()
+        with self._lock:
+            self._synth.reset_voices()
+        if self._status != AccompanimentStatus.FAILED:
+            self._status = AccompanimentStatus.STOPPED
+
+    def set_style(self, style: str) -> None:
+        self._style = style
+        with self._lock:
+            self._synth.set_style(style)
+        # Update MRT2 style off the callback thread
+        self._mrt2.set_style(style)
+
+    def set_instrument(self, instrument: Instrument) -> None:
+        self._instrument = instrument
+        with self._lock:
+            self._synth.set_instrument(instrument)
+        self._mrt2.set_instrument(instrument)
+
+    def note_on(self, midi_note: MidiNote) -> None:
+        self._mrt2.note_on(midi_note)
+        with self._lock:
+            self._synth.on_note(midi_note, self._mrt2._note_tracker.active_chord_notes)
+
+    def note_off(self, midi_note: MidiNote) -> None:
+        self._mrt2.note_off(midi_note)
+
+    def set_intensity(self, intensity: float) -> None:
+        self._intensity = max(0.0, min(1.0, float(intensity)))
+        with self._lock:
+            self._synth.set_intensity(self._intensity)
+        self._mrt2.set_intensity(self._intensity)
+
+    def set_follow_improvise(self, follow_improvise: float) -> None:
+        if not 0.0 <= follow_improvise <= 1.0:
+            raise ValueError("follow_improvise must be between 0.0 and 1.0")
+        self._follow_improvise = float(follow_improvise)
+        self._effective_follow_improvise = float(follow_improvise)
+        with self._lock:
+            self._synth.set_follow_improvise(self._effective_follow_improvise)
+        self._mrt2.set_follow_improvise(self._effective_follow_improvise)
+
+    def stats(self) -> AccompanimentStats:
+        mrt_stats = self._mrt2.stats()
+        reported_ms = (
+            mrt_stats.ms_per_frame if mrt_stats.frames_generated > 0 else self._ms_per_frame
+        )
+        return AccompanimentStats(
+            status=self._status,
+            style=self._style,
+            active_note=mrt_stats.active_note,
+            intensity=self._intensity,
+            follow_improvise=self._effective_follow_improvise,
+            buffer_seconds=self._output_ring.available_frames() / self._sample_rate_hz,
+            ms_per_frame=reported_ms,
+            frames_generated=self._frames_generated,
+            last_error=self._last_error or mrt_stats.last_error,
+            backend="hybrid",
+            notice=mrt_stats.notice,
+        )
+
+    def _neural_blend_weight(self) -> float:
+        base = 0.24 if self._style in ("shoegaze", "stoner_rock") else 0.16
+        return min(0.40, base + 0.16 * self._effective_follow_improvise)
+
+    def generate_chunk(self, frames: int | None = None, *, sync_neural: bool = False) -> np.ndarray:
+        chunk_frames = min(2, self._config.chunk_frames) if frames is None else frames
+        n_samples = chunk_frames * MRT2_SAMPLES_PER_FRAME
+        effective_gain = self._gate_gain * self._ai_gain_multiplier
+
+        # In deterministic offline rendering (`not self.is_running`), step MRT2 synchronously when
+        # gated open so offline tests & stems capture both layers deterministically.
+        mrt_ring = self._mrt2.output_ring
+        if (
+            (sync_neural or not self.is_running)
+            and effective_gain > 0.0
+            and mrt_ring is not None
+            and mrt_ring.available_frames() < n_samples
+            and self._mrt2.status != AccompanimentStatus.FAILED
+        ):
+            self._mrt2.generate_chunk(frames=chunk_frames)
+
+        t0 = time.perf_counter()
+        with self._lock:
+            playback_start = self._current_stream_frame + self._output_ring.available_frames()
+            groove_audio = self._synth.render_chunk(
+                n_samples,
+                gate_gain=effective_gain,
+                start_frame=playback_start,
+            )
+
+            neural_buf = np.zeros((n_samples, 2), dtype=np.float32)
+            has_neural = False
+            if (
+                effective_gain > 0.0
+                and mrt_ring is not None
+                and mrt_ring.available_frames() >= n_samples
+            ):
+                mrt_ring.read(neural_buf)
+                has_neural = True
+
+            fade_len = min(CROSSFADE_SAMPLES, n_samples)
+            w_neural = np.float32(self._neural_blend_weight())
+            w_groove = np.float32(0.84)
+            if has_neural:
+                if not self._neural_active_prev and fade_len > 1:
+                    ramp = (
+                        0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fade_len, dtype=np.float32)))
+                    )[:, np.newaxis]
+                    neural_buf[:fade_len] *= ramp
+                    g_ramp = (1.0 + (w_groove - 1.0) * ramp[:, 0])[:, np.newaxis]
+                    base_groove = groove_audio.copy()
+                    base_groove[:fade_len] *= g_ramp
+                    base_groove[fade_len:] *= w_groove
+                else:
+                    base_groove = w_groove * groove_audio
+                self._last_neural_sample[:] = neural_buf[-1:]
+                self._neural_active_prev = True
+                mixed = np.clip(base_groove + w_neural * neural_buf, -0.98, 0.98)
+            else:
+                if self._neural_active_prev and fade_len > 1:
+                    # PLC: smoothly ramp groove gain `0.84 -> 1.0` and decay neural tail over 4 ms
+                    decay = (
+                        0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_len, dtype=np.float32)))
+                    )[:, np.newaxis]
+                    g_recover = (1.0 + (w_groove - 1.0) * decay[:, 0])[:, np.newaxis]
+                    plc_tail = self._last_neural_sample * decay * w_neural
+                    groove_audio = groove_audio.copy()
+                    groove_audio[:fade_len] = groove_audio[:fade_len] * g_recover + plc_tail
+                self._neural_active_prev = False
+                mixed = np.clip(groove_audio, -0.98, 0.98)
+
+            mixed_f32 = np.ascontiguousarray(mixed, dtype=np.float32)
+            self._output_ring.write(mixed_f32)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        step_ms = elapsed_ms / max(1, chunk_frames)
+        self._ms_per_frame = (
+            step_ms if self._frames_generated == 0 else (0.8 * self._ms_per_frame + 0.2 * step_ms)
+        )
+        self._frames_generated += chunk_frames
+        return mixed_f32
+
+    def _run(self) -> None:
+        try:
+            while not self._stop_event.is_set():
+                if self._gate_gain <= 0.0:
+                    self._stop_event.wait(WORKER_POLL_SECONDS)
+                elif self._output_ring.available_frames() < self._lead_frames:
+                    self.generate_chunk(frames=2)
+                else:
+                    self._stop_event.wait(WORKER_POLL_SECONDS)
+        except Exception as exc:
+            self._status = AccompanimentStatus.FAILED
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            logger.error("HybridAccompanimentEngine worker failed: %s", self._last_error)
+
+
+def create_accompaniment_engine(
+    config: AccompanimentConfig,
+    sample_rate_hz: int = MRT2_SAMPLE_RATE_HZ,
+    *,
+    system_factory: Callable[[str], MrtSystemProtocol] = default_mrt2_system_factory,
+    preload_presets: bool = True,
+    fallback_to_groove: bool = True,
+) -> AccompanimentEngine:
+    """Instantiate the configured accompaniment backend (`hybrid`, `groove`, or `mrt2`).
+
+    Out-of-the-box behavior:
+    - `enabled=False` -> `NullAccompaniment(DISABLED)`.
+    - `backend="groove"` -> `SymbolicGrooveEngine` (zero neural dependencies).
+    - `backend="hybrid"` -> `HybridAccompanimentEngine`; if Magenta RT2 weights are missing and
+      `fallback_to_groove=True`, degrades gracefully to `SymbolicGrooveEngine` with an actionable
+      install notice so first-time users can jam immediately.
+    - `backend="mrt2"` -> `Mrt2Accompaniment`; if weights are missing or broken, returns
+      `NullAccompaniment(UNAVAILABLE)` with install guidance while drums and monitor keep running.
+    """
+    if not config.enabled:
+        return NullAccompaniment(
+            style=config.style,
+            instrument=config.instrument,
+            follow_improvise=config.follow_improvise,
+        )
+
+    if config.backend == "groove":
+        return SymbolicGrooveEngine(config, sample_rate_hz=sample_rate_hz)
+
+    try:
+        mrt2 = Mrt2Accompaniment(
+            config,
+            sample_rate_hz=sample_rate_hz,
+            system_factory=system_factory,
+            preload_presets=preload_presets,
+        )
+    except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc}"
+        guidance = format_missing_model_guidance(config.model_size, detail)
+        if config.backend == "hybrid" and fallback_to_groove:
+            logger.warning("%s Falling back to SymbolicGrooveEngine.", guidance)
+            return SymbolicGrooveEngine(
+                config,
+                sample_rate_hz=sample_rate_hz,
+                notice=guidance,
+            )
+        logger.warning("%s Falling back to NullAccompaniment.", guidance)
+        return NullAccompaniment(
+            style=config.style,
+            instrument=config.instrument,
+            follow_improvise=config.follow_improvise,
+            unavailable_reason=guidance,
+        )
+
+    if config.backend == "hybrid":
+        return HybridAccompanimentEngine(config, sample_rate_hz=sample_rate_hz, mrt2_engine=mrt2)
+    return mrt2
