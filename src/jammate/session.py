@@ -539,3 +539,19 @@ class JamSession:
         if callable(set_gate):
             set_gate(self.ai_entry.gate_gain)
         self.engine.processor.ai_gate_gain = self.ai_entry.gate_gain
+
+
+def _log_analysis_setup(
+    config: AnalysisConfig, worker: AnalysisWorker, sample_rate_hz: int
+) -> None:
+    min_hz, max_hz = config.pitch_range_hz
+    logger.info(
+        "Analysis: %s, %.0f-%.0f Hz, window %d frames (%.1f ms), hop %d frames (%.1f ms).",
+        config.instrument,
+        min_hz,
+        max_hz,
+        worker.window_frames,
+        1000 * worker.window_frames / sample_rate_hz,
+        config.hop_frames,
+        1000 * config.hop_frames / sample_rate_hz,
+    )
