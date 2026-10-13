@@ -408,3 +408,177 @@ def render_jam_offline(
         ai_roles_visited=tuple(ai_roles_visited),
     )
     return output, summary
+
+
+def format_render_summary(summary: RenderSummary) -> str:
+    bpm_str = f"{summary.locked_bpm:.1f} BPM" if summary.locked_bpm is not None else "unlocked"
+    lock_at = (
+        f" (locked at {summary.first_lock_seconds:.2f} s)"
+        if summary.first_lock_seconds is not None
+        else ""
+    )
+    if summary.drummer_entered:
+        at_str = f" at {summary.entry_seconds:.2f} s" if summary.entry_seconds is not None else ""
+        entry_str = f"entered bar {summary.entry_bar}{at_str}"
+    else:
+        entry_str = "did not enter"
+    states = " -> ".join(summary.states_visited)
+    tiers = ", ".join(summary.tiers_visited) or "none"
+    fills = ", ".join(str(b) for b in summary.fill_bars) or "none"
+    riff_str = (
+        f"{summary.riff_id} (x{summary.riff_iteration})" if summary.riff_id is not None else "none"
+    )
+    riffs_visited_str = " -> ".join(summary.riffs_visited) or "none"
+    lines = [
+        f"Duration: {summary.duration_seconds:.2f} s (rendered in {summary.wall_seconds:.2f} s)",
+        f"Analysis: {summary.notes_detected} notes, {summary.onsets_detected} onsets, "
+        f"tempo {bpm_str}{lock_at} (conf {summary.tempo_confidence:.2f})",
+        f"Riffs:    active {riff_str}, memory {summary.riffs_memorized}, "
+        f"visited [{riffs_visited_str}]",
+        f"Drummer:  {entry_str}, {summary.events_scheduled} events scheduled, "
+        f"states [{states}], tiers [{tiers}], fill bars [{fills}]",
+    ]
+    if summary.ai_enabled:
+        ai_entry_str = (
+            f"entered bar {summary.ai_entry_bar}" if summary.ai_entered else "did not enter"
+        )
+        lines.append(
+            f"AI:       {ai_entry_str}, {summary.ai_frames_generated} frames "
+            f"({summary.ai_ms_per_frame:.1f} ms/frame), underruns {summary.ai_underruns}"
+        )
+    lines.append(
+        f"Output:   peak {summary.peak_dbfs:.1f} dBFS, rms {summary.rms_dbfs:.1f} dBFS, "
+        f"max boundary jump {summary.max_boundary_jump:.4f}, "
+        f"dropped {summary.dropped_events}, stolen {summary.stolen_voices}"
+    )
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Render a riff WAV through analysis, drummer, and optional AI to a stereo WAV."
+    )
+    parser.add_argument("input_path", type=Path, help="Input mono or multichannel WAV (48 kHz)")
+    parser.add_argument("output_path", type=Path, help="Output stereo WAV path")
+    parser.add_argument("--instrument", choices=["bass", "guitar"], default="bass")
+    parser.add_argument(
+        "--style",
+        choices=list(STYLE_PRESETS),
+        default="rock",
+        help="Style preset for drums and AI (default: rock)",
+    )
+    parser.add_argument(
+        "--channel", type=int, default=1, help="Input channel (1-based, default: 1)"
+    )
+    parser.add_argument("--block-size", type=int, default=128, help="Frames per block (128 or 256)")
+    parser.add_argument("--bpm", type=float, default=None, help="Manual BPM override (50-200)")
+    parser.add_argument(
+        "--meter",
+        choices=list(METER_BEATS_PER_BAR),
+        default="4/4",
+        help="Time signature meter (4/4, 3/4, or 6/8; default: 4/4)",
+    )
+    parser.add_argument(
+        "--key",
+        default=None,
+        help="Manual key override (e.g. 'E minor', 'C major')",
+    )
+    parser.add_argument("--monitor-gain", type=float, default=1.0, help="Monitor bus gain (0-4)")
+    parser.add_argument("--drums-gain", type=float, default=0.8, help="Drums bus gain (0-4)")
+    parser.add_argument("--ai", action="store_true", help="Enable AI accompaniment")
+    parser.add_argument(
+        "--ai-backend",
+        choices=["hybrid", "groove", "mrt2"],
+        default="hybrid",
+        help="Accompaniment backend: hybrid, groove, or mrt2 (default: hybrid)",
+    )
+    parser.add_argument(
+        "--model-size",
+        choices=["mrt2_small", "mrt2_base"],
+        default="mrt2_small",
+        help="MRT2 model quality: mrt2_small (fast) or mrt2_base (high quality)",
+    )
+    parser.add_argument("--ai-gain", type=float, default=0.7, help="AI bus gain (0-4)")
+    parser.add_argument(
+        "--follow-improvise",
+        type=float,
+        default=0.5,
+        help="Follow (0.0) <-> Improvise (1.0) control",
+    )
+    parser.add_argument(
+        "--timing-offset",
+        type=float,
+        default=0.0,
+        help="Drum timing offset in seconds (-0.1 to 0.1)",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        style: StyleFamily = args.style
+        config = JamMateConfig(
+            audio=AudioConfig(
+                block_size_frames=args.block_size,
+                monitor_gain=args.monitor_gain,
+                drums_gain=args.drums_gain,
+                ai_gain=args.ai_gain,
+                ai_muted=not args.ai,
+            ),
+            analysis=AnalysisConfig(
+                instrument=args.instrument,
+                tempo=TempoConfig(manual_bpm=args.bpm),
+                key=KeyConfig(manual_key=args.key),
+            ),
+            beat_clock=BeatClockConfig(
+                meter=args.meter,
+            ),
+            drums=DrumConfig(
+                style=style,
+                timing_offset_seconds=args.timing_offset,
+            ),
+            ai=AccompanimentConfig(
+                enabled=args.ai,
+                backend=args.ai_backend,
+                model_size=args.model_size,
+                style=style,
+                instrument=args.instrument,
+                follow_improvise=args.follow_improvise,
+            ),
+        )
+    except ValidationError as exc:
+        print(f"error: invalid configuration: {exc}", file=sys.stderr)
+        return 2
+
+    if not args.input_path.exists():
+        print(f"error: input file not found: {args.input_path}", file=sys.stderr)
+        return 1
+
+    samples, sample_rate_hz = sf.read(args.input_path, dtype="float32", always_2d=True)
+    if sample_rate_hz != config.audio.sample_rate_hz:
+        print(
+            f"error: {args.input_path} is {sample_rate_hz} Hz; "
+            f"JamMate expects {config.audio.sample_rate_hz} Hz.",
+            file=sys.stderr,
+        )
+        return 1
+    if not 1 <= args.channel <= samples.shape[1]:
+        print(f"error: {args.input_path} has {samples.shape[1]} channel(s).", file=sys.stderr)
+        return 1
+
+    mono = np.ascontiguousarray(samples[:, args.channel - 1], dtype=np.float32)
+    try:
+        rendered, summary = render_jam_offline(mono, config)
+    finally:
+        if args.ai:
+            shutdown_mlx_runtime()
+    args.output_path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(args.output_path, rendered, sample_rate_hz, subtype="FLOAT")
+    print(f"Wrote {args.output_path} ({len(rendered)} stereo frames @ {sample_rate_hz} Hz)")
+    print(format_render_summary(summary))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
