@@ -1402,3 +1402,36 @@ class MainWindow(QMainWindow):
     def _on_debug_toggled(self, checked: bool) -> None:
         self.debug_panel.setVisible(checked)
         self.adjustSize()
+
+
+def run_gui(
+    config: JamMateConfig,
+    *,
+    session_factory: SessionFactory = JamSession,
+    inventory_provider: InventoryProvider = query_inventory,
+    refresh_inventory_provider: InventoryProvider | None = None,
+    warmup_fn: ModelWarmupFn | None = default_mrt2_system_factory,
+    preload_ai: bool = True,
+    preferences_path: Path | None = DEFAULT_PREFERENCES_PATH,
+) -> int:
+    """Create (or reuse) `QApplication`, show `MainWindow`, and run the Qt event loop."""
+    app = QApplication.instance()
+    owns_app = app is None
+    if app is None:
+        app = QApplication(sys.argv)
+    icon_path = resolve_app_icon_path()
+    if icon_path is not None and isinstance(app, QApplication):
+        app.setWindowIcon(QIcon(str(icon_path)))
+    window = MainWindow(
+        config,
+        session_factory=session_factory,
+        inventory_provider=inventory_provider,
+        refresh_inventory_provider=refresh_inventory_provider,
+        warmup_fn=warmup_fn,
+        preload_ai=preload_ai,
+        preferences_path=preferences_path,
+    )
+    window.show()
+    if owns_app:
+        return int(app.exec())
+    return 0
