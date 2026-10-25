@@ -469,3 +469,274 @@ def test_main_window_instrument_model_quality_and_hotplug_device_refresh(
         assert window.selected_output_device_name is None
     finally:
         window.close()
+
+
+def test_main_window_manual_overrides_tap_tempo_meter_and_reset_context(
+    qapp: QApplication,
+    fake_stream,
+    tmp_path,
+) -> None:
+    del qapp, fake_stream
+    from jammate.config import load_preferences
+
+    prefs_path = tmp_path / "settings.json"
+    window = MainWindow(
+        JamMateConfig(),
+        session_factory=_null_session_factory,
+        inventory_provider=_fake_inventory,
+        preload_ai=False,
+        shutdown_mlx_on_close=False,
+        preferences_path=prefs_path,
+    )
+    window.show()
+    try:
+        # Initially Auto BPM is checked, meter is 4/4 (4 beat dots), Key is Auto
+        assert window.auto_bpm_checkbox.isChecked()
+        assert not window.manual_bpm_spinbox.isEnabled()
+        assert window.selected_meter == "4/4"
+        assert len(window.beat_dots) == 4
+        assert window.selected_manual_key is None
+
+        # Start jamming
+        assert window.start_jam()
+        session = window.session
+        assert session is not None
+
+        # Tap tempo 4 times spaced 0.5 s apart -> 120 BPM, unchecks Auto BPM and locks session
+        assert window.tap_tempo(10.0) is None
+        assert window.tap_tempo(10.5) == pytest.approx(120.0)
+        assert window.tap_tempo(11.0) == pytest.approx(120.0)
+        assert window.tap_tempo(11.5) == pytest.approx(120.0)
+        assert not window.auto_bpm_checkbox.isChecked()
+        assert window.manual_bpm_spinbox.isEnabled()
+        assert window.manual_bpm_spinbox.value() == 120
+        assert session.state.bpm == pytest.approx(120.0)
+        assert session.state.tempo_locked is True
+        assert window.bpm_label.text() == "120 BPM"
+
+        # Adjust manual BPM spinbox directly -> 132 BPM
+        window.manual_bpm_spinbox.setValue(132)
+        assert session.state.bpm == pytest.approx(132.0)
+        assert window.bpm_label.text() == "132 BPM"
+
+        # Switch meter to 3/4 -> 3 beat dots visible, then 6/8 -> 6 beat dots visible
+        idx_3_4 = window.meter_combo.findData("3/4")
+        assert idx_3_4 >= 0
+        window.meter_combo.setCurrentIndex(idx_3_4)
+        assert window.selected_meter == "3/4"
+        assert len(window.beat_dots) == 3
+        assert session.meter == "3/4"
+        assert session.beat_clock.beats_per_bar == 3
+        assert load_preferences(prefs_path).meter == "3/4"
+
+        idx_6_8 = window.meter_combo.findData("6/8")
+        assert idx_6_8 >= 0
+        window.meter_combo.setCurrentIndex(idx_6_8)
+        assert window.selected_meter == "6/8"
+        assert len(window.beat_dots) == 6
+        assert session.meter == "6/8"
+        assert session.beat_clock.beats_per_bar == 6
+
+        # Select manual Key override -> E minor
+        key_idx = window.key_override_combo.findData("E minor")
+        assert key_idx >= 0
+        window.key_override_combo.setCurrentIndex(key_idx)
+        assert window.selected_manual_key == "E minor"
+        assert session.state.estimated_key == "E"
+        assert session.state.estimated_mode == "minor"
+        assert session.state.harmonic_confidence == pytest.approx(1.0)
+
+        # Re-enable Auto BPM and click Reset Context -> clears tempo lock while stream stays running
+        window.auto_bpm_checkbox.setChecked(True)
+        assert not window.manual_bpm_spinbox.isEnabled()
+        window.key_override_combo.setCurrentIndex(0)  # Auto
+        window.reset_context_button.click()
+        assert window.is_jamming
+        assert session.state.tempo_locked is False
+        assert session.state.bpm is None
+        assert session.state.estimated_key is None
+        assert window.debug_panel.midi_label.text() == "disabled"
+    finally:
+        window.close()
+
+
+def test_midi_input_selector_in_gui(
+    qapp: QApplication,
+    fake_stream,
+    tmp_path: Path,
+) -> None:
+    from PySide6.QtWidgets import QLabel
+
+    prefs_path = tmp_path / "settings.json"
+    window = MainWindow(
+        JamMateConfig(),
+        session_factory=_null_session_factory,
+        inventory_provider=_fake_inventory,
+        midi_inventory_provider=lambda: ["KeyStep 37", "Launchkey Mini"],
+        preload_ai=False,
+        shutdown_mlx_on_close=False,
+        preferences_path=prefs_path,
+    )
+    window.show()
+    try:
+        # MIDI In is hidden from the visible UI layout (Issue #1)
+        assert not window.midi_combo.isVisible()
+        visible_labels = [lbl.text() for lbl in window.findChildren(QLabel) if lbl.isVisible()]
+        assert "MIDI In" not in visible_labels
+
+        assert window.selected_midi_input_name is None
+        keystep_idx = window.midi_combo.findData("KeyStep 37")
+        assert keystep_idx >= 0
+        window.midi_combo.setCurrentIndex(keystep_idx)
+        assert window.selected_midi_input_name == "KeyStep 37"
+        assert load_preferences(prefs_path).midi_input_name == "KeyStep 37"
+    finally:
+        window.close()
+
+
+def test_step_8_3_input_channels_band_mixer_groove_shoegaze_and_right_debug_panel(
+    qapp: QApplication,
+    fake_stream,
+    tmp_path: Path,
+) -> None:
+    del qapp, fake_stream
+    prefs_path = tmp_path / "settings.json"
+    window = MainWindow(
+        JamMateConfig(),
+        session_factory=_null_session_factory,
+        inventory_provider=_fake_inventory,
+        preload_ai=False,
+        shutdown_mlx_on_close=False,
+        preferences_path=prefs_path,
+    )
+    window.show()
+    try:
+        # 1. Right-side DebugPanel layout (Issue #5)
+        assert window.main_hbox.count() == 2
+        assert window.main_hbox.itemAt(0).widget() is window.controls_panel
+        assert window.main_hbox.itemAt(1).widget() is window.debug_panel
+        assert not window.debug_panel.isVisible()
+        window.debug_toggle.setChecked(True)
+        assert window.debug_panel.isVisible()
+        window.debug_toggle.setChecked(False)
+        assert not window.debug_panel.isVisible()
+
+        # 2. Beginner-friendly Groove combo (Issue #6) & Shoegaze genre (Follow-up #1)
+        assert window.groove_label.text() == "Groove"
+        assert "4 Beats" in window.meter_combo.itemText(window.meter_combo.findData("4/4"))
+        assert "3 Beats" in window.meter_combo.itemText(window.meter_combo.findData("3/4"))
+        assert "6 Beats" in window.meter_combo.itemText(window.meter_combo.findData("6/8"))
+        assert "Standard" in window.meter_combo.toolTip()
+        shoegaze_idx = window.style_combo.findData("shoegaze")
+        assert shoegaze_idx >= 0
+        assert window.style_combo.itemText(shoegaze_idx) == "Shoegaze"
+
+        # 3. Dynamic Input Channel detection & selector (Follow-up #2)
+        # Default input is Built-in Microphone (1 channel) -> only "Channel 1 (Mono)"
+        assert window.input_channel_combo.count() == 1
+        assert window.input_channel_combo.itemText(0) == "Channel 1 (Mono)"
+        assert window.selected_input_channel_index == 0
+
+        # Select USB Audio CODEC (2 input channels) -> Channel 1, Channel 2, All Channels (Sum)
+        usb_in_idx = window.input_combo.findData("USB Audio CODEC")
+        window.input_combo.setCurrentIndex(usb_in_idx)
+        assert window.input_channel_combo.count() == 3
+        assert window.input_channel_combo.itemText(0) == "Channel 1"
+        assert window.input_channel_combo.itemData(0) == 0
+        assert window.input_channel_combo.itemText(1) == "Channel 2"
+        assert window.input_channel_combo.itemData(1) == 1
+        assert "All Channels" in window.input_channel_combo.itemText(2)
+        assert window.input_channel_combo.itemData(2) == -1
+
+        # Select Channel 2 (index 1) and verify it persists and passes into JamSession
+        ch2_idx = window.input_channel_combo.findData(1)
+        window.input_channel_combo.setCurrentIndex(ch2_idx)
+        assert window.selected_input_channel_index == 1
+        assert load_preferences(prefs_path).input_channel_index == 1
+
+        # 4. Separate Drums, Bass (AI), and Guitar (AI) mixer rows with live % labels (Issue #4b)
+        assert window.mixer_header_label.text() == "Band Mixer — Volume"
+        assert window.drums_volume_label.text() == "80%"
+        assert window.bass_volume_label.text() == "70%"
+        assert window.guitar_volume_label.text() == "70%"
+
+        # Default instrument is "bass" -> Guitar (AI) enabled, Bass (AI) disabled
+        assert window.selected_instrument == "bass"
+        assert window.guitar_toggle.isEnabled()
+        assert window.guitar_volume_slider.isEnabled()
+        assert not window.bass_toggle.isEnabled()
+        assert not window.bass_volume_slider.isEnabled()
+
+        # Switch to Electric Guitar -> Bass (AI) enabled, Guitar (AI) disabled
+        guitar_idx = window.instrument_combo.findData("guitar")
+        window.instrument_combo.setCurrentIndex(guitar_idx)
+        assert window.selected_instrument == "guitar"
+        assert window.bass_toggle.isEnabled()
+        assert window.bass_volume_slider.isEnabled()
+        assert not window.guitar_toggle.isEnabled()
+        assert not window.guitar_volume_slider.isEnabled()
+
+        # Adjust Drums and Bass (AI) volume sliders -> live percentage labels update
+        window.drums_volume_slider.setValue(135)
+        window.bass_volume_slider.setValue(95)
+        assert window.drums_volume_label.text() == "135%"
+        assert window.bass_volume_label.text() == "95%"
+        assert window.guitar_volume_label.text() == "95%"
+
+        assert window.start_jam()
+        assert not window.input_channel_combo.isEnabled()
+        assert window.session is not None
+        assert window.session.config.audio.input_channel_index == 1
+        assert not window.session.engine.processor.ai_muted
+
+        # Switch back to Bass live during jam -> Guitar (AI) toggle active, AI stays unmuted
+        bass_idx = window.instrument_combo.findData("bass")
+        window.instrument_combo.setCurrentIndex(bass_idx)
+        assert window.selected_instrument == "bass"
+        assert window.guitar_toggle.isEnabled()
+        assert window.guitar_toggle.isChecked()
+        assert not window.bass_toggle.isEnabled()
+        assert not window.bass_toggle.isChecked()
+        assert window.session.worker.instrument == "bass"
+        assert not window.session.engine.processor.ai_muted
+
+        window.stop_jam()
+        assert window.input_channel_combo.isEnabled()
+    finally:
+        window.close()
+
+
+def test_switching_model_size_triggers_background_warmup(
+    qapp: QApplication,
+    fake_stream,
+    tmp_path: Path,
+) -> None:
+    del qapp, fake_stream
+    warmed_models: list[str] = []
+    prefs_path = tmp_path / "settings.json"
+    window = MainWindow(
+        JamMateConfig(),
+        session_factory=_null_session_factory,
+        inventory_provider=_fake_inventory,
+        warmup_fn=warmed_models.append,
+        preload_ai=True,
+        shutdown_mlx_on_close=False,
+        preferences_path=prefs_path,
+    )
+    window.show()
+    try:
+        if window._warmup_thread is not None:
+            window._warmup_thread.join(timeout=2.0)
+        assert warmed_models == ["mrt2_small"]
+
+        base_idx = window.model_size_combo.findData("mrt2_base")
+        assert base_idx >= 0
+        window.model_size_combo.setCurrentIndex(base_idx)
+        if window._warmup_thread is not None:
+            window._warmup_thread.join(timeout=2.0)
+        window.poll_state()
+        assert warmed_models == ["mrt2_small", "mrt2_base"]
+        assert load_preferences(prefs_path).model_size == "mrt2_base"
+        assert window.status_label.text() == "Ready"
+    finally:
+        window.close()
