@@ -364,3 +364,257 @@ def validate_packaging_config(repo_root: Path = REPO_ROOT) -> PackagingCheckRepo
         native_source_present=native_present,
         errors=tuple(errors),
     )
+
+
+def format_packaging_report(report: PackagingCheckReport) -> str:
+    """Render a human-readable summary of `PackagingCheckReport`."""
+    status = "OK" if report.ok else "FAILED"
+    lines = [
+        f"JamMate macOS Packaging Check: {status}",
+        f"  Bundle ID:      {report.bundle_identifier}",
+        f"  Executable:     {report.executable_name}",
+        f"  App icon:       {report.icon_file} ({'present' if report.icon_present else 'missing'})",
+        f"  Architectures:  {', '.join(report.architectures) or '--'}",
+        f"  Mic permission: {report.microphone_description}",
+        f"  Entitlements:   {', '.join(report.entitlements) or '--'}",
+        (
+            f"  Drum assets:    {len(report.drum_assets)}/{len(KIT_FILENAMES)} "
+            f"({', '.join(report.drum_assets)})"
+        ),
+        f"  Native C++ src: {'present' if report.native_source_present else 'missing'}",
+    ]
+    if report.errors:
+        lines.append("  Errors:")
+        for err in report.errors:
+            lines.append(f"    - {err}")
+    return "\n".join(lines)
+
+
+def _launcher_script(python_executable: str) -> str:
+    return f"""#!/bin/bash
+set -euo pipefail
+CONTENTS_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+export PYTHONPATH="$RESOURCES_DIR${{PYTHONPATH:+:$PYTHONPATH}}"
+export JAMMATE_RESOURCES_DIR="$RESOURCES_DIR"
+if [ -z "${{MAGENTA_HOME:-}}" ]; then
+    if [ -d "$RESOURCES_DIR/magenta-rt-v2" ]; then
+        export MAGENTA_HOME="$RESOURCES_DIR"
+    elif [ -d "$HOME/Documents/Magenta/magenta-rt-v2" ]; then
+        export MAGENTA_HOME="$HOME/Documents/Magenta"
+    fi
+fi
+exec "{python_executable}" -m jammate.main "$@"
+"""
+
+
+def _bundle_magenta_models(
+    resources_dir: Path,
+    *,
+    magenta_root: Path | None = None,
+    copy_files: bool = False,
+) -> Path | None:
+    """Link or copy `mrt2_small`, `mrt2_base`, and resources into `Resources/magenta-rt-v2`."""
+    src_root = resolve_magenta_root(magenta_root)
+    if not src_root.is_dir():
+        return None
+    target_root = resources_dir / "magenta-rt-v2"
+    model_subdirs = (
+        "models/mrt2_small",
+        "models/mrt2_base",
+        "resources/musiccoca",
+        "resources/spectrostream",
+    )
+    for subdir in model_subdirs:
+        src_item = src_root / subdir
+        if not src_item.exists():
+            continue
+        dst_item = target_root / subdir
+        dst_item.parent.mkdir(parents=True, exist_ok=True)
+        if dst_item.exists() or dst_item.is_symlink():
+            if dst_item.is_symlink() or dst_item.is_file():
+                dst_item.unlink()
+            else:
+                shutil.rmtree(dst_item)
+        if copy_files:
+            shutil.copytree(src_item, dst_item)
+        else:
+            dst_item.symlink_to(src_item.resolve(), target_is_directory=True)
+    return target_root
+
+
+def build_app_bundle(
+    output_dir: Path = REPO_ROOT / "dist",
+    *,
+    repo_root: Path = REPO_ROOT,
+    sign: bool = True,
+    magenta_root: Path | None = None,
+    copy_models: bool = False,
+) -> Path:
+    """Assemble `JamMate.app` in `output_dir` and optionally sign it with `entitlements.plist`."""
+    ensure_app_icon_assets(repo_root)
+    report = validate_packaging_config(repo_root)
+    if not report.ok:
+        raise RuntimeError("Packaging validation failed: " + "; ".join(report.errors))
+
+    cpp_src = repo_root / "src" / "jammate" / "native" / "_jammate_native.cpp"
+    dylib_out = repo_root / "src" / "jammate" / "native" / "_jammate_native.dylib"
+    if cpp_src.is_file() and not dylib_out.is_file():
+        compile_native_extension(cpp_src, dylib_out)
+
+    app_path = output_dir / APP_BUNDLE_NAME
+    if app_path.exists():
+        shutil.rmtree(app_path)
+
+    contents_dir = app_path / "Contents"
+    macos_dir = contents_dir / "MacOS"
+    resources_dir = contents_dir / "Resources"
+    drums_target_dir = resources_dir / "assets" / "drums"
+    icon_target_dir = resources_dir / "assets" / "icon"
+
+    macos_dir.mkdir(parents=True, exist_ok=True)
+    drums_target_dir.mkdir(parents=True, exist_ok=True)
+    icon_target_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Info.plist, PkgInfo, entitlements.plist, and JamMate.icns
+    shutil.copy2(repo_root / "packaging" / "Info.plist", contents_dir / "Info.plist")
+    (contents_dir / "PkgInfo").write_text("APPL????", encoding="utf-8")
+    shutil.copy2(
+        repo_root / "packaging" / "entitlements.plist",
+        resources_dir / "entitlements.plist",
+    )
+    shutil.copy2(repo_root / "packaging" / "JamMate.icns", resources_dir / "JamMate.icns")
+    icon_png = repo_root / "assets" / "icon" / "jammate_icon.png"
+    if icon_png.is_file():
+        shutil.copy2(icon_png, icon_target_dir / "jammate_icon.png")
+
+    # 2. Bundle drum kit WAVs
+    for filename in KIT_FILENAMES.values():
+        shutil.copy2(repo_root / "assets" / "drums" / filename, drums_target_dir / filename)
+
+    # 3. Copy jammate package + compiled _jammate_native.dylib into Contents/Resources/jammate
+    shutil.copytree(
+        repo_root / "src" / "jammate",
+        resources_dir / "jammate",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+
+    # 4. Write executable launcher in Contents/MacOS/JamMate
+    executable_path = macos_dir / EXPECTED_EXECUTABLE
+    executable_path.write_text(_launcher_script(sys.executable), encoding="utf-8")
+    mode = executable_path.stat().st_mode
+    executable_path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    # 5. Ad-hoc codesign with microphone/audio entitlements (before adding external model symlinks)
+    if sign and shutil.which("codesign") is not None:
+        entitlements_path = repo_root / "packaging" / "entitlements.plist"
+        subprocess.run(
+            [
+                "codesign",
+                "--force",
+                "--deep",
+                "--sign",
+                "-",
+                "--entitlements",
+                str(entitlements_path),
+                str(app_path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    # 6. Link or copy Magenta RT2 models (mrt2_small + mrt2_base + resources) into Resources
+    _bundle_magenta_models(resources_dir, magenta_root=magenta_root, copy_files=copy_models)
+
+    return app_path
+
+
+def verify_built_bundle(app_path: Path) -> tuple[str, ...]:
+    """Verify the directory structure, plist, icon, executable, and assets of `app_path`."""
+    errors: list[str] = []
+    info_path = app_path / "Contents" / "Info.plist"
+    exe_path = app_path / "Contents" / "MacOS" / EXPECTED_EXECUTABLE
+    icns_path = app_path / "Contents" / "Resources" / "JamMate.icns"
+    drums_dir = app_path / "Contents" / "Resources" / "assets" / "drums"
+    pkg_dir = app_path / "Contents" / "Resources" / "jammate"
+
+    if not info_path.is_file():
+        errors.append(f"Missing bundle Info.plist: {info_path}")
+    if not icns_path.is_file() or icns_path.stat().st_size == 0:
+        errors.append(f"Missing bundle icon: {icns_path}")
+    if not exe_path.is_file():
+        errors.append(f"Missing bundle executable: {exe_path}")
+    elif not os.access(exe_path, os.X_OK):
+        errors.append(f"Bundle executable is not executable: {exe_path}")
+    for filename in KIT_FILENAMES.values():
+        if not (drums_dir / filename).is_file():
+            errors.append(f"Missing bundled drum sample: {drums_dir / filename}")
+    if not (pkg_dir / "main.py").is_file():
+        errors.append(f"Missing bundled package entry point: {pkg_dir / 'main.py'}")
+    return tuple(errors)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Build or validate the standalone macOS JamMate.app bundle.",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="validate packaging configuration (Info.plist, entitlements, icon, assets) and exit",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=REPO_ROOT / "dist",
+        help="directory where JamMate.app will be written (default: dist/)",
+    )
+    parser.add_argument(
+        "--no-sign",
+        action="store_true",
+        help="skip ad-hoc codesign step",
+    )
+    parser.add_argument(
+        "--copy-models",
+        action="store_true",
+        help="copy Magenta RT2 model directories into Contents/Resources instead of symlinking",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    ensure_app_icon_assets(REPO_ROOT)
+    report = validate_packaging_config(REPO_ROOT)
+    if args.check:
+        print(format_packaging_report(report))
+        return 0 if report.ok else 1
+
+    if not report.ok:
+        print(format_packaging_report(report), file=sys.stderr)
+        return 1
+
+    if CPP_SOURCE_PATH.is_file() and not DYLIB_PATH.is_file():
+        compile_native_extension(CPP_SOURCE_PATH, DYLIB_PATH)
+
+    app_path = build_app_bundle(
+        args.output_dir,
+        repo_root=REPO_ROOT,
+        sign=not args.no_sign,
+        copy_models=args.copy_models,
+    )
+    bundle_errors = verify_built_bundle(app_path)
+    if bundle_errors:
+        for err in bundle_errors:
+            print(f"Bundle verification error: {err}", file=sys.stderr)
+        return 1
+
+    print(f"Built {app_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
