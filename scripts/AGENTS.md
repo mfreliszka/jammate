@@ -1,0 +1,20 @@
+# scripts/ — Offline Evaluation, Capture & Packaging CLI Tools
+
+Standalone developer and CI scripts driving `jammate.*` libraries outside the live GUI. The runtime
+package (`src/jammate/`) never imports from `scripts/`.
+
+| Script | Purpose |
+|---|---|
+| `capture_input.py` | Record raw mono `48 kHz` instrument audio through `RingBuffer` to WAV for `tests/data/` fixtures |
+| `analyze_wav.py` | Stream a WAV file through `AnalysisWorker` in block-sized chunks and print the event timeline (`--hops`, `--tempo`, `--key`) |
+| `make_placeholder_kit.py` | Synthesize license-clean acoustic-style placeholder drum kit WAVs into `assets/drums/` |
+| `render_jam.py` | Offline end-to-end jam renderer: streams an input WAV through analysis, BeatClock, drummer, and optional accompaniment into a mixed WAV |
+| `benchmark_system.py` | Reproducible Apple Silicon benchmark suite (`128`-frame callback latency, C++20 vs NumPy DSP speedup, `AnalysisWorker` hop time, and accompaniment RTF) |
+| `generate_showcase_assets.py` | Headless generator for `docs/assets/jammate-ui.png` (`MainWindow` + `DebugPanel`) and `docs/assets/accompaniment-comparison.svg` |
+| `build_macos_app.py` | Validate packaging assets (`--check`), generate `JamMate.icns`, and assemble + ad-hoc sign `dist/JamMate.app` |
+
+## Invariants
+
+- Execute via `uv run python scripts/<name>.py ...`; every script exposes `--help`.
+- Keep scripts thin: delegate DSP, scheduling, and rendering logic to `src/jammate/`.
+- Never overwrite curated fixtures in `tests/data/` unless explicitly requested.
