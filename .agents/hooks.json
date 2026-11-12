@@ -1,0 +1,32 @@
+{
+  "privacy-and-git-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 hooks/pre_tool_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "post-edit-architecture-and-lint": {
+    "enabled": true,
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 hooks/post_edit_check.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
