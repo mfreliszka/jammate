@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "jammate-dev": {
+      "command": "./run_mcp.sh"
+    }
+  }
+}

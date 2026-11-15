@@ -1,0 +1,11 @@
+{
+  "name": "jammate-dev",
+  "author": {
+    "name": "Michał Freliszka",
+    "url": "https://github.com/mfreliszka"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mfreliszka/jammate"
+  }
+}
