@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  verify-apple-silicon:
+    name: Apple Silicon (arm64) — Lint, Types, C++20 Kernels & Tests
+    runs-on: macos-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+      MAGENTA_HOME: /tmp/jammate-ci-no-weights
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Verify Apple Silicon (arm64) runner
+        run: |
+          uname -a
+          test "$(uname -m)" = "arm64"
+
+      - name: Install uv & Python 3.12
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Sync locked Python 3.12 environment
+        run: uv sync --locked
+
+      - name: Compile C++20 realtime DSP & mixer extension
+        run: |
+          uv run python -c "from jammate.native.kernels import compile_native_extension; p = compile_native_extension(); print('Compiled:', p)"
+
+      - name: Lint & format check (Ruff)
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Static type check (Pyright)
+        run: uv run pyright
+
+      - name: Verify layered architecture DAG & realtime callback safety
+        run: |
+          uv run python .agents/skills/pre-review-gate/scripts/check_architecture.py
+          uv run python .agents/skills/realtime-audio-audit/scripts/audit_realtime_safety.py --budget-us 500
+
+      - name: Run deterministic test suite (no audio/MIDI hardware required)
+        run: uv run pytest --junitxml=/tmp/pytest-results.xml
+
+      - name: Surface pytest failure annotations
+        if: failure()
+        run: |
+          uv run python -c '
+          import pathlib, xml.etree.ElementTree as ET
+          p = pathlib.Path("/tmp/pytest-results.xml")
+          if p.is_file():
+              for tc in ET.parse(p).findall(".//testcase"):
+                  cls_name = tc.get("classname") or ""
+                  tc_name = tc.get("name") or ""
+                  for fail in list(tc.findall("failure")) + list(tc.findall("error")):
+                      msg = (fail.get("message") or fail.text or "failed").splitlines()[0][:240]
+                      print(f"::error title={cls_name}.{tc_name}::{msg}")
+          '
+
+      - name: Validate macOS .app packaging configuration
+        run: uv run python scripts/build_macos_app.py --check
