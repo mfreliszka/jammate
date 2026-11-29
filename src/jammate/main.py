@@ -102,8 +102,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         metavar="GAIN",
         help=(
-            "linear gain of the bass in the output, 0 to 4; use 0 with an interface's direct "
-            f"monitoring (default: {AudioConfig().monitor_gain})"
+            "linear gain of the instrument in the output, 0 to 4; use 0 with an interface's "
+            f"direct monitoring (default: {AudioConfig().monitor_gain})"
         ),
     )
     parser.add_argument(

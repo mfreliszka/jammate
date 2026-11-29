@@ -1,4 +1,4 @@
-"""End-to-end full-band validation tests (108, 114, 115)."""
+"""End-to-end full-band validation tests."""
 
 from __future__ import annotations
 

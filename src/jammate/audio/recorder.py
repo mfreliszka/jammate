@@ -1,4 +1,4 @@
-"""Realtime-safe master stereo WAV recorder (84, 129).
+"""Realtime-safe master stereo and 4-stem WAV recorders.
 
 The audio callback writes the post-clip stereo `outdata` block into a preallocated `RingBuffer`
 (`channels=2`). A background writer thread (`jammate-recorder`) drains the ring and streams the

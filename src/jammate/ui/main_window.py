@@ -1,4 +1,4 @@
-"""Main product window for JamMate (57, 83, 84, 138, 139)."""
+"""Main desktop window for JamMate."""
 
 from __future__ import annotations
 

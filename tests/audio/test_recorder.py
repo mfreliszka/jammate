@@ -1,4 +1,4 @@
-"""Tests for MasterRecorder and UserPreferences (84, 85, 129)."""
+"""Tests for MasterRecorder, StemRecorder, and UserPreferences."""
 
 from __future__ import annotations
 
