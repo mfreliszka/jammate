@@ -11,7 +11,13 @@ import json
 import re
 import sys
 
-PROTECTED_FILES = ("job.md", "SHOWCASE_PLAN.md", ".env")
+PROTECTED_FILES = (
+    "job.md",
+    "SHOWCASE_PLAN.md",
+    "PORTFOLIO_SHOWCASE_PLAYBOOK.md",
+    "PROJECT_INSPECTION_REPORT.md",
+    ".env",
+)
 DESTRUCTIVE_GIT_PATTERNS = (
     r"\bgit\s+reset\s+--hard\b",
     r"\bgit\s+push\s+.*--force\b",

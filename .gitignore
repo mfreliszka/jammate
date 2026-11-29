@@ -231,10 +231,12 @@ out.wav
 .LSOverride
 ._*
 
-# Local private notes, v1 archives & career documents (never commit)
+# Local scratch notes, playbooks, reports & archived specs
+docs/archive/
 job.md
 SHOWCASE_PLAN.md
-docs/archive/
+PORTFOLIO_SHOWCASE_PLAYBOOK.md
+PROJECT_INSPECTION_REPORT.md
 
 # Local agent / typechecker caches
 .gemini/
