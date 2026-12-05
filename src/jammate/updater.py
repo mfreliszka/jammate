@@ -20,6 +20,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -36,10 +37,15 @@ from jammate import APP_BUNDLE_NAME, __version__
 logger = logging.getLogger(__name__)
 
 DEFAULT_GITHUB_REPO = "mfreliszka/jammate"
+BUNDLE_IDENTIFIER = "com.jammate.app"
 PATCH_ARCHIVE_NAME = "JamMate-patch-arm64.tar.gz"
 FULL_ARCHIVE_NAME = "JamMate-macos-arm64.tar.gz"
 MANIFEST_FILENAME = "release-manifest.json"
 BUILD_INFO_FILENAME = "build-info.json"
+ADHOC_TCC_MARKER_FILENAME = "adhoc_tcc_marker.json"
+DEFAULT_ADHOC_TCC_MARKER_PATH = (
+    Path.home() / "Library" / "Application Support" / "JamMate" / ADHOC_TCC_MARKER_FILENAME
+)
 
 _CHUNK_SIZE_BYTES = 65_536
 _USER_AGENT = "JamMate-Updater/1.0"
@@ -638,9 +644,117 @@ if ! swap_direct; then
 fi
 
 /usr/bin/xattr -cr "$TARGET_APP" 2>/dev/null || true
+if /usr/bin/codesign -dv "$TARGET_APP" 2>&1 | grep -q "Signature=adhoc"; then
+    /usr/bin/tccutil reset Microphone {BUNDLE_IDENTIFIER} 2>/dev/null || true
+fi
 /usr/bin/open "$TARGET_APP"
 rm -f "$0"
 """
+
+
+def is_adhoc_signed_bundle(app_bundle: Path) -> bool:
+    """Return True if `app_bundle` carries an ad-hoc macOS code signature (`Signature=adhoc`)."""
+    codesign_bin = shutil.which("codesign")
+    if codesign_bin is None or not app_bundle.is_dir():
+        return False
+    try:
+        proc = subprocess.run(
+            [codesign_bin, "-dv", str(app_bundle)],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except Exception:
+        return False
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    return "Signature=adhoc" in combined
+
+
+def compute_bundle_binary_fingerprint(app_bundle: Path, version: str) -> str:
+    """Compute a SHA-256 fingerprint of the bundle's main executable, `Info.plist`, and version."""
+    digest = hashlib.sha256()
+    digest.update(version.encode("utf-8"))
+    for rel in (
+        Path("Contents") / "MacOS" / "JamMate",
+        Path("Contents") / "Info.plist",
+    ):
+        candidate = app_bundle / rel
+        if candidate.is_file():
+            digest.update(compute_file_sha256(candidate).encode("ascii"))
+    return digest.hexdigest()
+
+
+def reset_microphone_tcc(bundle_id: str = BUNDLE_IDENTIFIER) -> bool:
+    """Reset stale macOS TCC Microphone records for `bundle_id` via `/usr/bin/tccutil`."""
+    tccutil_bin = shutil.which("tccutil") or "/usr/bin/tccutil"
+    if not Path(tccutil_bin).is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [tccutil_bin, "reset", "Microphone", bundle_id],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+    except Exception as exc:
+        logger.warning("Failed to run tccutil Microphone reset for %s: %s", bundle_id, exc)
+        return False
+    return proc.returncode == 0
+
+
+def ensure_fresh_adhoc_mic_permission(
+    *,
+    installed_info: InstalledBuildInfo | None = None,
+    marker_path: Path = DEFAULT_ADHOC_TCC_MARKER_PATH,
+    bundle_id: str = BUNDLE_IDENTIFIER,
+    platform_name: str | None = None,
+    is_adhoc_fn: Callable[[Path], bool] = is_adhoc_signed_bundle,
+    reset_fn: Callable[[str], bool] = reset_microphone_tcc,
+) -> bool:
+    """Clear stale macOS Sequoia ad-hoc `CDHash` TCC Microphone state once after a bundle update.
+
+    On macOS 15+, an ad-hoc signed `.app` whose `CDHash` changed via in-app update receives silent
+    zero-filled audio frames (`-80 dBFS`) from CoreAudio without re-prompting. Resetting the
+    `Microphone` TCC entry once per new ad-hoc binary fingerprint lets macOS cleanly prompt the
+    user on the next `START JAM`. Never runs outside a packaged macOS `.app` bundle or on
+    Developer-ID-signed builds.
+    """
+    plat = sys.platform if platform_name is None else platform_name
+    if plat != "darwin":
+        return False
+    info = installed_info or detect_installed_build()
+    app_bundle = info.app_bundle_path
+    if not info.can_self_update or app_bundle is None:
+        return False
+    if not is_adhoc_fn(app_bundle):
+        return False
+
+    fingerprint = compute_bundle_binary_fingerprint(app_bundle, info.version)
+    if marker_path.is_file():
+        try:
+            saved = json.loads(marker_path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and saved.get("fingerprint") == fingerprint:
+                return False
+        except Exception as exc:
+            logger.debug("Could not read ad-hoc TCC marker %s: %s", marker_path, exc)
+
+    did_reset = reset_fn(bundle_id)
+    try:
+        marker_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = marker_path.with_suffix(f"{marker_path.suffix}.tmp")
+        payload = json.dumps({"version": info.version, "fingerprint": fingerprint}, indent=2) + "\n"
+        tmp_path.write_text(payload, encoding="utf-8")
+        tmp_path.replace(marker_path)
+    except Exception as exc:
+        logger.warning("Could not write ad-hoc TCC marker %s: %s", marker_path, exc)
+
+    if did_reset:
+        logger.info(
+            "Cleared stale ad-hoc macOS Microphone TCC entry for %s (v%s).",
+            bundle_id,
+            info.version,
+        )
+    return did_reset
 
 
 def spawn_atomic_swap_and_relaunch(

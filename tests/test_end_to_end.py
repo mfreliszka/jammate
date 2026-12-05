@@ -552,3 +552,48 @@ def test_post_mvp_milestones_5_6_7_full_system_validation(
     assert build_mod.validate_packaging_config().ok is True
     app_path = build_mod.build_app_bundle(tmp_path / "dist", sign=False)
     assert build_mod.verify_built_bundle(app_path) == ()
+
+
+def test_quiet_passive_bass_di_live_jam_enters_drums_and_ai_guitar() -> None:
+    """End-to-end offline jam with a quiet passive-DI bass signal (~-44 dBFS peak, syncopated 4/4
+    groove at 100 BPM) must detect notes/onsets, lock tempo, and render audible drums + guitar."""
+    from scripts.render_jam import render_jam_offline
+
+    from tests.signals import plucked_note, silence
+
+    sr = 48_000
+    beat_s = 0.60  # 100 BPM
+    bar_notes = [
+        ("E1", 0.0, 0.28),
+        ("E1", 0.30, 0.28),
+        ("G1", 0.60, 0.55),
+        ("A1", 1.20, 0.55),
+        ("B1", 1.80, 0.55),
+    ]
+    bar_frames = round(4.0 * beat_s * sr)
+    total_bars = 8
+    bass_audio = np.zeros(total_bars * bar_frames + sr, dtype=np.float32)
+    for bar in range(total_bars):
+        bar_start = round(0.3 * sr) + bar * bar_frames
+        for note_name, rel_s, dur_s in bar_notes:
+            start_idx = bar_start + round(rel_s * sr)
+            pluck = plucked_note(note_name, dur_s, amplitude=0.007, sample_rate_hz=sr)
+            end_idx = min(len(bass_audio), start_idx + len(pluck))
+            bass_audio[start_idx:end_idx] += pluck[: end_idx - start_idx]
+    bass_audio = np.concatenate([silence(0.2, sample_rate_hz=sr), bass_audio])
+
+    cfg = JamMateConfig(
+        audio=AudioConfig(monitor_gain=0.0, drums_gain=0.9, ai_gain=0.8, ai_muted=False),
+        analysis=AnalysisConfig(instrument="bass"),
+        drums=DrumConfig(style="rock"),
+        ai=AccompanimentConfig(enabled=True, backend="groove", instrument="bass", style="rock"),
+    )
+    stereo, summary = render_jam_offline(bass_audio, cfg)
+
+    assert summary.tempo_locked is True
+    assert summary.locked_bpm == pytest.approx(100.0, abs=2.0)
+    assert summary.drummer_entered is True
+    assert summary.events_scheduled > 20
+    assert summary.ai_entered is True
+    assert summary.ai_frames_generated > 0
+    assert float(np.max(np.abs(stereo))) > 0.05

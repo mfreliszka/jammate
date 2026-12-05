@@ -23,6 +23,7 @@ from jammate.updater import (
     build_swap_shell_script,
     compute_file_sha256,
     detect_installed_build,
+    ensure_fresh_adhoc_mic_permission,
     fetch_latest_release,
     is_newer_version,
     parse_version_tuple,
@@ -319,3 +320,101 @@ def test_swap_script_and_update_controller_lifecycle(tmp_path: Path) -> None:
     assert controller.trigger_relaunch() is True
     assert controller.trigger_relaunch() is False
     assert relaunched_calls == [(app_path, staged_path)]
+
+
+def test_ensure_fresh_adhoc_mic_permission_resets_only_on_bundle_change(tmp_path: Path) -> None:
+    app_path = _create_fake_app(
+        tmp_path / "Applications" / "Frelixon JamMate.app",
+        version="0.1.5",
+        lock_sha="lock_1",
+    )
+    installed = InstalledBuildInfo(
+        version="0.1.5",
+        uv_lock_sha256="lock_1",
+        standalone=True,
+        github_repo="mfreliszka/jammate",
+        app_bundle_path=app_path,
+    )
+    marker_path = tmp_path / "support" / "adhoc_tcc_marker.json"
+    reset_calls: list[str] = []
+
+    # 1. First launch after updating from <= 0.1.4 (no marker yet, ad-hoc signed) -> resets once
+    assert (
+        ensure_fresh_adhoc_mic_permission(
+            installed_info=installed,
+            marker_path=marker_path,
+            platform_name="darwin",
+            is_adhoc_fn=lambda _p: True,
+            reset_fn=lambda bid: (reset_calls.append(bid), True)[-1],
+        )
+        is True
+    )
+    assert reset_calls == ["com.jammate.app"]
+    assert marker_path.is_file()
+
+    # 2. Subsequent launch of the exact same binary -> no redundant TCC reset
+    assert (
+        ensure_fresh_adhoc_mic_permission(
+            installed_info=installed,
+            marker_path=marker_path,
+            platform_name="darwin",
+            is_adhoc_fn=lambda _p: True,
+            reset_fn=lambda bid: (reset_calls.append(bid), True)[-1],
+        )
+        is False
+    )
+    assert reset_calls == ["com.jammate.app"]
+
+    # 3. In-app patch replaces Contents/MacOS/JamMate -> fingerprint changes -> resets once again
+    (app_path / "Contents" / "MacOS" / "JamMate").write_text(
+        "#!/bin/sh\necho v0.1.6\nexit 0\n",
+        encoding="utf-8",
+    )
+    updated = InstalledBuildInfo(
+        version="0.1.6",
+        uv_lock_sha256="lock_1",
+        standalone=True,
+        github_repo="mfreliszka/jammate",
+        app_bundle_path=app_path,
+    )
+    assert (
+        ensure_fresh_adhoc_mic_permission(
+            installed_info=updated,
+            marker_path=marker_path,
+            platform_name="darwin",
+            is_adhoc_fn=lambda _p: True,
+            reset_fn=lambda bid: (reset_calls.append(bid), True)[-1],
+        )
+        is True
+    )
+    assert len(reset_calls) == 2
+
+    # 4. Developer-ID signed builds and non-bundle dev runs never reset TCC
+    assert (
+        ensure_fresh_adhoc_mic_permission(
+            installed_info=updated,
+            marker_path=tmp_path / "other_marker.json",
+            platform_name="darwin",
+            is_adhoc_fn=lambda _p: False,
+            reset_fn=lambda bid: (reset_calls.append(bid), True)[-1],
+        )
+        is False
+    )
+    dev_info = InstalledBuildInfo(
+        version="0.1.6",
+        uv_lock_sha256=None,
+        standalone=False,
+        github_repo="mfreliszka/jammate",
+        app_bundle_path=None,
+    )
+    assert (
+        ensure_fresh_adhoc_mic_permission(
+            installed_info=dev_info,
+            marker_path=tmp_path / "dev_marker.json",
+            platform_name="darwin",
+            is_adhoc_fn=lambda _p: True,
+            reset_fn=lambda bid: (reset_calls.append(bid), True)[-1],
+        )
+        is False
+    )
+    assert len(reset_calls) == 2

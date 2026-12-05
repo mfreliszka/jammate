@@ -103,6 +103,14 @@ if [ -d "$APP_TARGET" ]; then
         chown -R "${CONSOLE_USER}:staff" "$APP_TARGET" 2>/dev/null || true
     fi
     /usr/bin/xattr -cr "$APP_TARGET" 2>/dev/null || true
+    if [ -z "$INSTALL_ROOT" ] \
+       && /usr/bin/codesign -dv "$APP_TARGET" 2>&1 | grep -q "Signature=adhoc"; then
+        /usr/bin/tccutil reset Microphone com.jammate.app 2>/dev/null || true
+        if [ "$(id -u)" -eq 0 ] && [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
+            su - "$CONSOLE_USER" -c "/usr/bin/tccutil reset Microphone com.jammate.app" \
+                2>/dev/null || true
+        fi
+    fi
 fi
 
 SEED_ROOT="${INSTALL_ROOT}/Library/Application Support/JamMate/model-seed/magenta-rt-v2"

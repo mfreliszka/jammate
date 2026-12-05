@@ -490,6 +490,39 @@ class AnalysisConfig(BaseModel):
         default_min_hz, default_max_hz = INSTRUMENT_PITCH_RANGES_HZ[self.instrument]
         return (self.pitch_min_hz or default_min_hz, self.pitch_max_hz or default_max_hz)
 
+    @property
+    def effective_level_gate_dbfs(self) -> float:
+        """Level gate with extra headroom for passive DI bass pickups unless overridden."""
+        if self.instrument == "bass" and "level_gate_dbfs" not in self.model_fields_set:
+            return min(self.level_gate_dbfs, -52.0)
+        return self.level_gate_dbfs
+
+    @property
+    def effective_onset_min_level_dbfs(self) -> float:
+        """Onset RMS floor with extra headroom for passive DI bass pickups unless overridden."""
+        if self.instrument == "bass" and "min_level_dbfs" not in self.onset.model_fields_set:
+            return min(self.onset.min_level_dbfs, -56.0)
+        return self.onset.min_level_dbfs
+
+    @property
+    def effective_tempo_config(self) -> TempoConfig:
+        """Tempo config adapted for low-frequency bass attack envelopes unless overridden."""
+        if self.instrument != "bass":
+            return self.tempo
+        updates: dict[str, object] = {}
+        set_fields = self.tempo.model_fields_set
+        if "timing_tolerance_seconds" not in set_fields:
+            updates["timing_tolerance_seconds"] = 0.035
+        if "min_onsets" not in set_fields:
+            updates["min_onsets"] = 4
+        if "lock_seconds" not in set_fields:
+            updates["lock_seconds"] = 1.6
+        if "lock_significance" not in set_fields:
+            updates["lock_significance"] = 5.6
+        if not updates:
+            return self.tempo
+        return self.tempo.model_copy(update=updates)
+
     @model_validator(mode="after")
     def _check_ranges(self) -> Self:
         min_hz, max_hz = self.pitch_range_hz

@@ -49,6 +49,10 @@ class IntensityTracker:
         self.value = 0.0
         self._reported = 0.0
 
+    def set_level_gate_dbfs(self, gate_dbfs: float) -> None:
+        """Update the playing-state RMS gate (e.g. when switching instrument)."""
+        self._gate_dbfs = float(gate_dbfs)
+
     def update(
         self, frame: PitchFrame, onset: OnsetEvent | None, user_is_playing: bool
     ) -> IntensityUpdate | None:
@@ -104,9 +108,10 @@ class PlayingStateTracker:
 
     def __init__(self, config: AnalysisConfig, sample_rate_hz: int) -> None:
         self._config = config.playing
-        self._gate_dbfs = config.level_gate_dbfs
+        self._gate_dbfs = config.effective_level_gate_dbfs
         self._sample_rate_hz = sample_rate_hz
         self._hold_frames = seconds_to_frames(self._config.hold_seconds, sample_rate_hz)
+        self._attack_settle_frames = seconds_to_frames(0.08, sample_rate_hz)
         self._max_sustain_frames = seconds_to_frames(
             self._config.max_sustain_seconds, sample_rate_hz
         )
@@ -120,14 +125,22 @@ class PlayingStateTracker:
         self._above_gate = False
         self.state = PlayingState.STOPPED
 
+    def set_level_gate_dbfs(self, gate_dbfs: float) -> None:
+        """Update the playing-state RMS gate (e.g. when switching instrument)."""
+        self._gate_dbfs = float(gate_dbfs)
+
     def update(
         self, frame: PitchFrame, onset: OnsetEvent | None, current_note: MidiNote | None
     ) -> PlayingStateUpdate | None:
         if onset is not None:
             self._last_onset_frame = onset.frame_index
-            # The onset is reported one hop after its attack, so this frame's level is the
-            # level just after the attack.
             self._last_attack_dbfs = frame.rms_dbfs
+        elif (
+            self._last_onset_frame is not None
+            and frame.frame_index - self._last_onset_frame <= self._attack_settle_frames
+        ):
+            # Bass YIN windows span 57 ms; track peak window RMS as the window fills post-attack.
+            self._last_attack_dbfs = max(self._last_attack_dbfs, frame.rms_dbfs)
         threshold = self._gate_dbfs - (self._config.gate_hysteresis_db if self._above_gate else 0.0)
         self._above_gate = frame.rms_dbfs >= threshold
         self._levels_dbfs.append(frame.rms_dbfs)
@@ -147,7 +160,7 @@ class PlayingStateTracker:
             math.inf if self._last_onset_frame is None else frame_index - self._last_onset_frame
         )
         if since_onset <= self._hold_frames:
-            if self._last_attack_dbfs >= self._gate_dbfs:
+            if self._last_attack_dbfs >= self._gate_dbfs or current_note is not None:
                 return PlayingState.PLAYING
             return PlayingState.TOO_QUIET
         if current_note is not None:

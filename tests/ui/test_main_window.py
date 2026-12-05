@@ -824,3 +824,55 @@ def test_main_window_update_button_workflow_and_jam_lock(
         assert jammate_threads == []
     finally:
         window.close()
+
+
+def test_main_window_mid_jam_toggles_usb_channel_auto_sum_and_silent_input_notice(
+    qapp: QApplication,
+    fake_stream,
+    tmp_path: Path,
+) -> None:
+    del qapp, fake_stream
+    import numpy as np
+
+    prefs_path = tmp_path / "settings.json"
+    window = MainWindow(
+        JamMateConfig(),
+        session_factory=_null_session_factory,
+        inventory_provider=_fake_inventory,
+        preload_ai=False,
+        shutdown_mlx_on_close=False,
+        preferences_path=prefs_path,
+    )
+    window.show()
+    try:
+        # Switching from 1-ch Built-in Mic to 2-ch USB Audio CODEC auto-selects All Channels (-1)
+        usb_in = window.input_combo.findData("USB Audio CODEC")
+        window.input_combo.setCurrentIndex(usb_in)
+        assert window.selected_input_channel_index == -1
+
+        # Start jam with BOTH Drums and Guitar (AI) toggled OFF, then toggle both ON mid-jam
+        window.drums_toggle.setChecked(False)
+        window.ai_toggle.setChecked(False)
+        assert window.start_jam()
+        session = window.session
+        assert session is not None
+        assert session.config.ai.enabled is True
+        assert session.engine.processor.drums_muted is True
+        assert session.engine.processor.ai_muted is True
+
+        window.drums_toggle.setChecked(True)
+        window.ai_toggle.setChecked(True)
+        assert session.engine.processor.drums_muted is False
+        assert session.engine.processor.ai_muted is False
+
+        # Feed >= 3.6 s of dead-silent zeros (-80 dBFS) -> actionable Microphone / Channel notice
+        silent_chunks = np.zeros((360 * 480, 1), dtype=np.float32)
+        for offset in range(0, len(silent_chunks), 4800):
+            session.engine.input_ring.write(silent_chunks[offset : offset + 4800])
+            session.worker.process_available()
+        window.poll_state()
+        assert window.ai_notice_label.isVisible()
+        assert "Microphone" in window.ai_notice_label.text()
+        assert "All Channels" in window.ai_notice_label.text()
+    finally:
+        window.close()

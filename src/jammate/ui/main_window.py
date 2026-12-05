@@ -66,7 +66,12 @@ from jammate.music.state import MusicalState
 from jammate.music.styles import STYLE_PRESETS
 from jammate.session import JamSession
 from jammate.ui.debug_panel import DebugDiagnostics, DebugPanel
-from jammate.updater import AppUpdateController, UpdateStateSnapshot, UpdateStatus
+from jammate.updater import (
+    AppUpdateController,
+    UpdateStateSnapshot,
+    UpdateStatus,
+    ensure_fresh_adhoc_mic_permission,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +180,7 @@ class MainWindow(QMainWindow):
         self._folder_opener = folder_opener
         self._last_recorded_path: Path | None = None
         self._last_inventory: DeviceInventory | None = None
+        self._last_selected_input_max_channels: int = 1
 
         self._session: JamSession | None = None
         self._last_error: str | None = None
@@ -890,13 +896,38 @@ class MainWindow(QMainWindow):
         self.status_label.setText(status_text)
         self._style_status_badge(status_text)
         session_notice = self._session.ai.stats().notice if self._session is not None else None
-        active_notice = session_notice or (
-            self._warmup_notice if self.selected_ai_backend != "groove" else None
+        input_notice = self._format_input_signal_notice(state)
+        active_notice = (
+            session_notice
+            or input_notice
+            or (self._warmup_notice if self.selected_ai_backend != "groove" else None)
         )
         self.ai_notice_label.setText(active_notice or "")
         self.ai_notice_label.setVisible(bool(active_notice))
         self._sync_update_controls()
         self.debug_panel.update_diagnostics(DebugDiagnostics.from_session(self._session))
+
+    def _format_input_signal_notice(self, state: MusicalState) -> str | None:
+        """Return an actionable banner when an active jam receives zero or near-zero audio."""
+        if self._session is None or not self._session.is_running:
+            return None
+        if state.user_is_playing:
+            return None
+        stats = self._session.worker.stats()
+        if stats.hops_processed < 350 or stats.onsets > 0:
+            return None
+        if stats.max_peak_dbfs <= -75.0:
+            return (
+                "No input audio detected (-80 dBFS). Allow Microphone access for "
+                f"{APP_DISPLAY_NAME} in macOS System Settings > Privacy & Security, or select "
+                "'All Channels (Sum)' in Input Channel if plugged into Input 2."
+            )
+        if state.playing_state == PlayingState.TOO_QUIET or stats.max_peak_dbfs < -48.0:
+            return (
+                "Input signal is very quiet — raise Input Gain on your audio interface or select "
+                "'All Channels (Sum)' in Input Channel."
+            )
+        return None
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Ordered shutdown on window close: stop timer, stop session, save prefs, close MLX."""
@@ -1025,6 +1056,7 @@ class MainWindow(QMainWindow):
                 self.input_channel_combo.addItem(f"All Channels (Ch 1-{max_ch} Sum)", userData=-1)
             idx = self.input_channel_combo.findData(target_ch)
             self.input_channel_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            self._last_selected_input_max_channels = max_ch
         finally:
             self.input_channel_combo.blockSignals(False)
 
@@ -1091,7 +1123,7 @@ class MainWindow(QMainWindow):
         drum_cfg = self._base_config.drums.model_copy(update={"style": style})
         ai_cfg = self._base_config.ai.model_copy(
             update={
-                "enabled": self._base_config.ai.enabled or self.ai_toggle.isChecked(),
+                "enabled": True,
                 "backend": self.selected_ai_backend,
                 "model_size": model_size,
                 "style": style,
@@ -1269,7 +1301,10 @@ class MainWindow(QMainWindow):
 
     def _on_input_device_changed(self, _index: int) -> None:
         prev_ch = self.selected_input_channel_index
-        self._populate_input_channels(preferred_channel=prev_ch)
+        prev_max_ch = self._last_selected_input_max_channels
+        new_max_ch = self._selected_input_max_channels()
+        target_ch = -1 if (prev_max_ch <= 1 and new_max_ch >= 2 and prev_ch == 0) else prev_ch
+        self._populate_input_channels(preferred_channel=target_ch)
         self._save_preferences_if_enabled()
 
     def _on_input_channel_changed(self, _index: int) -> None:
@@ -1545,6 +1580,7 @@ def run_gui(
     preferences_path: Path | None = DEFAULT_PREFERENCES_PATH,
 ) -> int:
     """Create (or reuse) `QApplication`, show `MainWindow`, and run the Qt event loop."""
+    ensure_fresh_adhoc_mic_permission()
     app = QApplication.instance()
     owns_app = app is None
     if app is None:

@@ -63,6 +63,7 @@ class OnsetDetector:
         if hop_frames > FFT_FRAMES:
             raise ValueError(f"hop_frames must not exceed {FFT_FRAMES}")
         self._config = config
+        self._min_level_dbfs = analysis_config.effective_onset_min_level_dbfs
         self._gate_db = analysis_config.new_note_gate_db
         self._sample_rate_hz = sample_rate_hz
         self._refractory_frames = seconds_to_frames(config.refractory_seconds, sample_rate_hz)
@@ -123,7 +124,7 @@ class OnsetDetector:
         is_peak = value >= self._before_candidate_value and value > next_value
         if not is_peak or value <= self._candidate_threshold:
             return None
-        if next_frame.rms_dbfs < self._config.min_level_dbfs:
+        if next_frame.rms_dbfs < self._min_level_dbfs:
             return None
         if next_frame.is_far_below_playing_level(self._gate_db):
             return None
@@ -140,6 +141,10 @@ class OnsetDetector:
             timestamp_seconds=frames_to_seconds(frame_index, self._sample_rate_hz),
             strength=float(np.max(np.abs(self._recent[attack_offset:]))),
         )
+
+    def set_min_level_dbfs(self, min_level_dbfs: float) -> None:
+        """Update the post-onset minimum RMS floor (e.g. when switching instrument)."""
+        self._min_level_dbfs = float(min_level_dbfs)
 
     def _attack_offset(self) -> int:
         """Offset in `_recent` of the attack: see the module docstring (Timing)."""

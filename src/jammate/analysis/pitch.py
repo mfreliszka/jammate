@@ -187,7 +187,7 @@ class PitchDetector:
             self._playing_level_dbfs, rms_dbfs, self._release_db_per_hop
         )
         levels = (rms_dbfs, peak_dbfs, self._playing_level_dbfs)
-        if rms_dbfs < self._config.level_gate_dbfs:
+        if rms_dbfs < self._config.effective_level_gate_dbfs:
             return PitchFrame(end_frame, None, 0.0, *levels)
         result = yin(
             window,

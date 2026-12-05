@@ -146,6 +146,9 @@ class AnalysisWorker:
         self._config = new_config
         self._detector = new_detector
         self._key = new_key
+        self._onsets.set_min_level_dbfs(new_config.effective_onset_min_level_dbfs)
+        self._playing.set_level_gate_dbfs(new_config.effective_level_gate_dbfs)
+        self._tempo.set_instrument(instrument)
         self._stabilizer.reset()
 
     def set_manual_bpm(self, manual_bpm: float | None) -> None:

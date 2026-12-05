@@ -42,7 +42,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.special import erf
 
-from jammate.config import AnalysisConfig, TempoConfig
+from jammate.config import AnalysisConfig, Instrument, TempoConfig
 from jammate.music.events import OnsetEvent, SampleFrame, TempoUpdate, frames_to_seconds
 
 STEPS_PER_OCTAVE = 144  # beat candidates 0.5% apart
@@ -57,6 +57,12 @@ DOUBLE_TRIGGER_MAX_SECONDS = 0.115  # coalesce pick/fret-buzz double triggers in
 SEARCH_SILENCE_RESET_SECONDS = 2.5  # clear stale unlocked onset history after a playing pause
 FAST_RIFF_IOI_THRESHOLD_SECONDS = 0.21  # >= ~4.8 attacks/s indicates fast 8th-note riff (143+ BPM)
 SLOW_BALLAD_IOI_THRESHOLD_SECONDS = 0.72  # <= ~83 attacks/min indicates slow quarter-note pulse
+CONSENSUS_MIN_ONSETS = 7  # sustained live playing fallback for syncopated/human-feel grooves
+CONSENSUS_MIN_SPAN_SECONDS = 3.0
+CONSENSUS_MIN_CLARITY = 0.48
+CONSENSUS_MIN_SIGNIFICANCE = 4.0
+CONSENSUS_AGREEMENT_PERCENT = 3.8
+CONSENSUS_MIN_ESTIMATES = 5
 
 
 @dataclass(frozen=True)
@@ -319,7 +325,8 @@ class TempoTracker:
     """
 
     def __init__(self, config: AnalysisConfig, sample_rate_hz: int) -> None:
-        self._config = config.tempo
+        self._analysis_config = config
+        self._config = config.effective_tempo_config
         self._sample_rate_hz = sample_rate_hz
         self._onset_seconds: deque[float] = deque(
             maxlen=math.ceil(self._config.window_seconds * MAX_ONSETS_PER_SECOND)
@@ -339,10 +346,20 @@ class TempoTracker:
         self._run_estimates = 0  # agreeing estimates in the current run (searching)
         self._run_start_seconds = 0.0
         self._search_misses = 0
+        self._consensus_bpm: float | None = None
+        self._consensus_count = 0
+        self._consensus_start_seconds = 0.0
         self._disagreeing_since_seconds: float | None = None  # locked only
         self._locked_since_seconds: float | None = None
         self._last_track_seconds: float | None = None
         self._reported = self.state
+
+    def set_instrument(self, instrument: Instrument) -> None:
+        """Update active instrument (`guitar` or `bass`) and refresh adapted tempo tolerances."""
+        if instrument == self._analysis_config.instrument:
+            return
+        self._analysis_config = self._analysis_config.model_copy(update={"instrument": instrument})
+        self._config = self._analysis_config.effective_tempo_config
 
     @property
     def manual_bpm(self) -> float | None:
@@ -372,6 +389,8 @@ class TempoTracker:
                 self._confidence = 0.0
                 self._run_estimates = 0
                 self._search_misses = 0
+                self._consensus_bpm = None
+                self._consensus_count = 0
                 self._disagreeing_since_seconds = None
                 self._locked_since_seconds = None
                 self._last_track_seconds = None
@@ -388,6 +407,8 @@ class TempoTracker:
         self._locked = True
         self._confidence = 1.0
         self._search_misses = 0
+        self._consensus_bpm = None
+        self._consensus_count = 0
         self._disagreeing_since_seconds = None
         self._locked_since_seconds = None
         self._last_track_seconds = None
@@ -400,6 +421,9 @@ class TempoTracker:
         self._run_estimates = 0
         self._run_start_seconds = 0.0
         self._search_misses = 0
+        self._consensus_bpm = None
+        self._consensus_count = 0
+        self._consensus_start_seconds = 0.0
         self._disagreeing_since_seconds = None
         self._locked_since_seconds = None
         self._last_track_seconds = None
@@ -428,6 +452,8 @@ class TempoTracker:
             self._onset_seconds.clear()
             self._run_estimates = 0
             self._search_misses = 0
+            self._consensus_bpm = None
+            self._consensus_count = 0
         self._onset_seconds.append(now_seconds)
         while self._onset_seconds[0] <= now_seconds - self._config.window_seconds:
             self._onset_seconds.popleft()
@@ -445,8 +471,59 @@ class TempoTracker:
             and abs(estimate.bpm / bpm - 1.0) * 100.0 <= config.agreement_percent
         )
 
+    def _update_consensus(self, onset_seconds: np.ndarray, now_seconds: float) -> bool:
+        """Track sustained multi-bar BPM agreement for human syncopated playing in silence."""
+        config = self._config
+        if (
+            len(onset_seconds) < CONSENSUS_MIN_ONSETS
+            or float(onset_seconds[-1] - onset_seconds[0]) < CONSENSUS_MIN_SPAN_SECONDS
+        ):
+            self._consensus_bpm = None
+            self._consensus_count = 0
+            return False
+        est = estimate_tempo(
+            onset_seconds,
+            config.preferred_bpm,
+            config,
+            resolve_octave=True,
+            beats_per_bar=self._beats_per_bar,
+        )
+        if (
+            est is None
+            or est.clarity < CONSENSUS_MIN_CLARITY
+            or est.significance < CONSENSUS_MIN_SIGNIFICANCE
+        ):
+            self._consensus_bpm = None
+            self._consensus_count = 0
+            return False
+        if (
+            self._consensus_bpm is not None
+            and abs(est.bpm / self._consensus_bpm - 1.0) * 100.0 <= CONSENSUS_AGREEMENT_PERCENT
+        ):
+            self._consensus_bpm = 0.75 * self._consensus_bpm + 0.25 * est.bpm
+            self._consensus_count += 1
+        else:
+            self._consensus_bpm = est.bpm
+            self._consensus_count = 1
+            self._consensus_start_seconds = now_seconds
+        return (
+            self._consensus_count >= CONSENSUS_MIN_ESTIMATES
+            and now_seconds - self._consensus_start_seconds >= config.lock_seconds
+        )
+
+    def _lock_at(self, bpm: float, now_seconds: float, clarity: float) -> None:
+        self._bpm = bpm
+        self._locked = True
+        self._locked_since_seconds = now_seconds
+        self._last_track_seconds = now_seconds
+        self._confidence = max(self._confidence, clarity, 0.70, self._config.min_clarity)
+        self._disagreeing_since_seconds = None
+        self._consensus_bpm = None
+        self._consensus_count = 0
+
     def _search(self, onset_seconds: np.ndarray, now_seconds: float) -> None:
         config = self._config
+        consensus_ready = self._update_consensus(onset_seconds, now_seconds)
         if self._run_estimates > 0 and self._bpm is not None:
             estimate = estimate_tempo(
                 onset_seconds,
@@ -477,16 +554,17 @@ class TempoTracker:
                     and now_seconds - self._run_start_seconds >= config.lock_seconds
                     and estimate.significance >= config.lock_significance
                 ):
-                    self._locked = True
-                    self._locked_since_seconds = now_seconds
-                    self._last_track_seconds = now_seconds
-                    self._confidence = max(self._confidence, estimate.clarity)
-                    self._disagreeing_since_seconds = None
+                    self._lock_at(estimate.bpm, now_seconds, estimate.clarity)
                 return
             if self._run_estimates >= 2 and self._search_misses == 0:
                 self._search_misses = 1
                 self._move_confidence(0.0)
+                if consensus_ready and self._consensus_bpm is not None:
+                    self._lock_at(self._consensus_bpm, now_seconds, 0.72)
                 return
+        if consensus_ready and self._consensus_bpm is not None:
+            self._lock_at(self._consensus_bpm, now_seconds, 0.72)
+            return
         self._start_run(onset_seconds, now_seconds)
 
     def _start_run(self, onset_seconds: np.ndarray, now_seconds: float) -> None:
@@ -529,6 +607,7 @@ class TempoTracker:
         dt_seconds = max(0.05, now_seconds - prev_t)
         self._last_track_seconds = now_seconds
 
+        locked_floor = max(0.65, config.min_clarity)
         if self._agrees(estimate, self._bpm):
             if not in_hold or estimate.clarity >= 0.85:
                 slew_rate = (
@@ -541,7 +620,7 @@ class TempoTracker:
                 raw_delta = gain * (estimate.bpm - self._bpm)
                 self._bpm += max(-max_delta, min(max_delta, raw_delta))
             self._disagreeing_since_seconds = None
-            self._move_confidence(estimate.clarity)
+            self._move_confidence(max(estimate.clarity, locked_floor))
             return
 
         if in_hold:
@@ -549,12 +628,15 @@ class TempoTracker:
             self._disagreeing_since_seconds = None
             return
 
-        self._move_confidence(0.0)
+        # Keep confidence above the drummer/AI entry threshold while locked so loose fills or
+        # post-pause re-entries never deadlock with `tempo_locked=True` and `confidence < 0.60`.
+        self._move_confidence(locked_floor)
         if self._disagreeing_since_seconds is None:
             self._disagreeing_since_seconds = now_seconds
         elif now_seconds - self._disagreeing_since_seconds >= config.unlock_seconds:
             self._locked = False
             self._locked_since_seconds = None
+            self._confidence = 0.0
             self._start_run(onset_seconds, now_seconds)
 
     def _move_confidence(self, support: float) -> None:

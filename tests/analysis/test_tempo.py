@@ -457,3 +457,33 @@ def test_two_bar_post_lock_hold_and_syncopated_fill_keep_tempo_steady() -> None:
     assert tracker.state.locked
     locked_bpms = [u.bpm for u in updates if u.locked and u.bpm is not None]
     assert all(abs(b - 100.0) <= 1.5 for b in locked_bpms)
+
+
+def test_improvised_human_bass_locks_and_keeps_entry_confidence_through_fills() -> None:
+    """Varied syncopated bass bars with +/-38 ms fingerstyle jitter must lock near 100 BPM and
+    keep `confidence >= 0.65` while locked so `DrummerController` never deadlocks on re-entry."""
+    bass_cfg = AnalysisConfig(instrument="bass")
+    patterns = (
+        (0.0, 0.5, 1.0, 2.0, 2.5, 3.0),
+        (0.0, 0.5, 1.5, 2.0, 3.0, 3.5),
+        (0.0, 1.0, 2.0, 2.5, 3.0, 3.75),
+        (0.0, 0.5, 0.75, 1.5, 2.0, 2.5, 3.0),
+    )
+    rng = np.random.default_rng(102)
+    times: list[float] = []
+    now_s = 1.0
+    for bar_idx in range(8):
+        beat_s = 60.0 / (100.0 + float(rng.normal(0.0, 2.0)))
+        for beat_offset in patterns[bar_idx % len(patterns)]:
+            times.append(now_s + beat_offset * beat_s + float(rng.normal(0.0, 0.038)))
+        now_s += 4.0 * beat_s
+    # Append 2s of off-grid fills after lock: confidence must stay >= 0.65 while still locked
+    fill_times = now_s + np.array([0.0, 0.23, 0.49, 0.91, 1.37, 1.81])
+    all_times = np.sort(np.concatenate([np.maximum(0.1, times), fill_times]))
+
+    tracker, updates = _track(all_times, bass_cfg)
+
+    assert any(u.locked for u in updates)
+    assert tracker.state.locked
+    assert tracker.state.bpm == pytest.approx(100.0, abs=3.0)
+    assert tracker.state.confidence >= 0.65
