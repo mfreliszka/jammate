@@ -1,3 +1,5 @@
-"""JamMate: a local realtime jam companion that listens to a bass player and joins in."""
+"""Frelixon JamMate: a local realtime AI jam band companion."""
 
-__version__ = "0.1.1"
+APP_DISPLAY_NAME = "Frelixon JamMate"
+APP_BUNDLE_NAME = "Frelixon JamMate.app"
+__version__ = "0.1.2"

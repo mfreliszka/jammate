@@ -1,4 +1,4 @@
-# JamMate
+# Frelixon JamMate
 
 **Start playing. Your band joins in.**
 

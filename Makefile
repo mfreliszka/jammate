@@ -84,13 +84,13 @@ render: ## Render an offline jam from FILE to OUT (default out.wav), e.g. FILE=t
 	$(if $(FILE),,$(error FILE is required, e.g. make render FILE=tests/data/guitar_riff_e2_g2_a2_120bpm.wav OUT=out.wav))
 	uv run python scripts/render_jam.py "$(FILE)" "$(OUT)" --instrument $(INSTRUMENT) --style $(STYLE) --model-size $(MODEL)
 
-app: ## Build the standalone macOS JamMate.app bundle
+app: ## Build the standalone macOS Frelixon JamMate.app bundle
 	PYTHONUNBUFFERED=1 uv run python scripts/build_macos_app.py
 
-installer: ## Build the pendrive macOS .pkg installer (JamMate.app + mrt2_base AI model)
+installer: ## Build the pendrive macOS .pkg installer (Frelixon JamMate.app + mrt2_base AI model)
 	PYTHONUNBUFFERED=1 uv run python scripts/build_macos_installer.py
 
-release-artifacts: ## Build standalone JamMate.app + fast-patch and full update archives in dist/
+release-artifacts: ## Build standalone Frelixon JamMate.app + fast-patch and full update archives in dist/
 	PYTHONUNBUFFERED=1 uv run python scripts/build_macos_app.py --package-release
 
 bump: ## Bump version across pyproject.toml, __init__.py, and Info.plist (VERSION=0.1.1)

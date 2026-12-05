@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-and-release:
-    name: Build Standalone JamMate.app & Publish GitHub Release
+    name: Build Standalone Frelixon JamMate.app & Publish GitHub Release
     runs-on: macos-latest
     env:
       QT_QPA_PLATFORM: offscreen
@@ -56,7 +56,7 @@ jobs:
           echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
           echo "tag=v${CLEAN_VER}" >> "$GITHUB_OUTPUT"
 
-      - name: Build standalone JamMate.app & release update archives
+      - name: Build standalone Frelixon JamMate.app & release update archives
         run: |
           uv run python scripts/build_macos_app.py \
             --output-dir dist \
@@ -68,7 +68,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: JamMate ${{ steps.meta.outputs.tag }}
+          name: Frelixon JamMate ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           files: |
             dist/release-manifest.json

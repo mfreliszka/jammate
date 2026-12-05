@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>JamMate</string>
+	<string>Frelixon JamMate</string>
 	<key>CFBundleExecutable</key>
 	<string>JamMate</string>
 	<key>CFBundleIconFile</key>
@@ -11,13 +11,13 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.jammate.app</string>
 	<key>CFBundleName</key>
-	<string>JamMate</string>
+	<string>Frelixon JamMate</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.1</string>
+	<string>0.1.2</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.1</string>
+	<string>0.1.2</string>
 	<key>LSArchitecturePriority</key>
 	<array>
 		<string>arm64</string>
@@ -27,10 +27,10 @@
 	<key>LSRequiresNativeExecution</key>
 	<true/>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>JamMate needs audio input access to listen to your instrument in real time.</string>
+	<string>Frelixon JamMate needs audio input access to listen to your instrument in real time.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>JamMate needs audio input access from your USB audio interface to detect your guitar or bass playing in real time.</string>
+	<string>Frelixon JamMate needs audio input access from your USB audio interface to detect your guitar or bass playing in real time.</string>
 </dict>
 </plist>

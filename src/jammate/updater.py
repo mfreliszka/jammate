@@ -31,7 +31,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from jammate import __version__
+from jammate import APP_BUNDLE_NAME, __version__
 
 logger = logging.getLogger(__name__)
 
@@ -432,8 +432,10 @@ def _clone_app_bundle(src_app: Path, dst_app: Path) -> None:
 
 def _apply_patch_overlay(staged_app: Path, patch_extract_dir: Path) -> None:
     source_root = patch_extract_dir
-    if (patch_extract_dir / "JamMate.app" / "Contents").is_dir():
-        source_root = patch_extract_dir / "JamMate.app"
+    for bundle_name in (APP_BUNDLE_NAME, "JamMate.app"):
+        if (patch_extract_dir / bundle_name / "Contents").is_dir():
+            source_root = patch_extract_dir / bundle_name
+            break
     if not (source_root / "Contents").is_dir():
         raise ValueError("Patch archive is missing Contents/ directory")
 
@@ -462,9 +464,10 @@ def _apply_patch_overlay(staged_app: Path, patch_extract_dir: Path) -> None:
 
 
 def _find_extracted_app(extract_dir: Path) -> Path:
-    direct = extract_dir / "JamMate.app"
-    if direct.is_dir():
-        return direct
+    for bundle_name in (APP_BUNDLE_NAME, "JamMate.app"):
+        direct = extract_dir / bundle_name
+        if direct.is_dir():
+            return direct
     for candidate in sorted(extract_dir.rglob("*.app")):
         if candidate.is_dir() and (candidate / "Contents" / "Info.plist").is_file():
             return candidate
@@ -545,7 +548,7 @@ def stage_release_update(
         on_applying()
 
     if use_patch:
-        staged_app = work_dir / "JamMate.app"
+        staged_app = work_dir / installed.app_bundle_path.name
         _clone_app_bundle(installed.app_bundle_path, staged_app)
         patch_extract_dir = work_dir / "patch_extract"
         _safe_extract_tar(archive_path, patch_extract_dir)
@@ -555,7 +558,7 @@ def stage_release_update(
         full_extract_dir = work_dir / "full_extract"
         _safe_extract_tar(archive_path, full_extract_dir)
         extracted_app = _find_extracted_app(full_extract_dir)
-        staged_app = work_dir / "JamMate.app"
+        staged_app = work_dir / extracted_app.name
         if extracted_app != staged_app:
             if staged_app.exists():
                 shutil.rmtree(staged_app)

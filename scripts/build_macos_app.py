@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
+from jammate import APP_BUNDLE_NAME, APP_DISPLAY_NAME
 from jammate.ai.model_manager import resolve_magenta_root
 from jammate.drums.sampler import KIT_FILENAMES
 from jammate.native.kernels import CPP_SOURCE_PATH, DYLIB_PATH, compile_native_extension
@@ -44,7 +45,6 @@ from jammate.updater import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-APP_BUNDLE_NAME = "JamMate.app"
 EXPECTED_BUNDLE_ID = "com.jammate.app"
 EXPECTED_EXECUTABLE = "JamMate"
 EXPECTED_ICON_NAME = "JamMate"
@@ -1129,6 +1129,9 @@ def build_app_bundle(
     app_path = output_dir / APP_BUNDLE_NAME
     if app_path.exists():
         shutil.rmtree(app_path)
+    legacy_app_path = output_dir / "JamMate.app"
+    if APP_BUNDLE_NAME != "JamMate.app" and legacy_app_path.exists():
+        shutil.rmtree(legacy_app_path)
 
     contents_dir = app_path / "Contents"
     macos_dir = contents_dir / "MacOS"
@@ -1200,7 +1203,7 @@ def build_app_bundle(
             executable_path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     # 6. Ad-hoc codesign with microphone/audio entitlements (before adding external model symlinks)
-    with _maybe_step(4, "Podpisywanie JamMate.app (codesign + uprawnienia audio)"):
+    with _maybe_step(4, f"Podpisywanie {APP_BUNDLE_NAME} (codesign + uprawnienia audio)"):
         if sign and shutil.which("codesign") is not None:
             entitlements_path = repo_root / "packaging" / "entitlements.plist"
             subprocess.run(
@@ -1321,7 +1324,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     total_steps = 5 if args.package_release else 4
     progress = TerminalProgress()
     progress.banner(
-        f"JamMate v{ver} — Budowanie aplikacji macOS ({'standalone' if standalone else 'dev'})"
+        f"{APP_DISPLAY_NAME} v{ver} — Budowanie aplikacji macOS "
+        f"({'standalone' if standalone else 'dev'})"
     )
 
     app_path = build_app_bundle(

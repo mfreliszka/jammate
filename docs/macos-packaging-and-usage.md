@@ -84,12 +84,12 @@ uv run mrt models download mrt2_base
 uv run python scripts/build_macos_app.py --check
 ```
 
-### Step 3: Build & Launch `dist/JamMate.app` (Standalone Apple Silicon Bundle)
+### Step 3: Build & Launch `dist/Frelixon JamMate.app` (Standalone Apple Silicon Bundle)
 ```bash
 make app
-open dist/JamMate.app
+open "dist/Frelixon JamMate.app"
 ```
-*(Builds a self-contained `JamMate.app` with relocatable Python 3.12, pruned PySide6, MLX, and a compiled `arm64` Mach-O launcher. Pass `--dev-launcher` to `scripts/build_macos_app.py` for a lightweight `.venv` wrapper, or `--package-release` to generate GitHub Releases update tarballs + `release-manifest.json`.)*
+*(Builds a self-contained `Frelixon JamMate.app` with relocatable Python 3.12, pruned PySide6, MLX, and a compiled `arm64` Mach-O launcher. Pass `--dev-launcher` to `scripts/build_macos_app.py` for a lightweight `.venv` wrapper, or `--package-release` to generate GitHub Releases update tarballs + `release-manifest.json`.)*
 
 ---
 
@@ -99,7 +99,7 @@ open dist/JamMate.app
   ```bash
   make installer
   ```
-  Produces `dist/JamMate-Full-Installer.pkg` (~4 GB), which installs `/Applications/JamMate.app` and seeds `mrt2_base`, `musiccoca`, and `spectrostream` into `~/Documents/Magenta/magenta-rt-v2/`. See [INSTALACJA_I_AKTUALIZACJE.md](../INSTALACJA_I_AKTUALIZACJE.md) for the concise Polish end-user guide.
+  Produces `dist/Frelixon-JamMate-Full-Installer.pkg` (~4 GB), which installs `/Applications/Frelixon JamMate.app` and seeds `mrt2_base`, `musiccoca`, and `spectrostream` into `~/Documents/Magenta/magenta-rt-v2/`. See [INSTALACJA_I_AKTUALIZACJE.md](../INSTALACJA_I_AKTUALIZACJE.md) for the concise Polish end-user guide.
 
 - **Publishing an update for the in-app `Update` button:**
   ```bash
@@ -128,8 +128,8 @@ open dist/JamMate.app
    uv run mrt models init
    uv run mrt models download mrt2_small
    ```
-4. **Build and install `JamMate.app`:**
+4. **Build and install `Frelixon JamMate.app`:**
    ```bash
    make app
-   cp -R dist/JamMate.app /Applications/
+   cp -R "dist/Frelixon JamMate.app" /Applications/
    ```

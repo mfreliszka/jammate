@@ -71,6 +71,8 @@ def test_main_window_controls_full_jam_lifecycle_and_closes_cleanly(
     )
     window.show()
 
+    assert window.windowTitle() == "Frelixon JamMate"
+    assert window.title_label.text() == "Frelixon JamMate"
     assert window.status_label.text() == "Ready"
     assert window.jam_button.text() == "START JAM"
     assert window.note_label.text() == "--"
@@ -749,9 +751,9 @@ def test_main_window_update_button_workflow_and_jam_lock(
     tmp_path: Path,
 ) -> None:
     del qapp, fake_stream
-    app_bundle = tmp_path / "Applications" / "JamMate.app"
+    app_bundle = tmp_path / "Applications" / "Frelixon JamMate.app"
     (app_bundle / "Contents" / "MacOS").mkdir(parents=True)
-    staged_app = tmp_path / "staged" / "JamMate.app"
+    staged_app = tmp_path / "staged" / "Frelixon JamMate.app"
     staged_app.mkdir(parents=True)
     relaunched: list[tuple[Path, Path]] = []
 

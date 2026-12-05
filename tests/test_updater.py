@@ -81,7 +81,9 @@ def test_version_parsing_and_comparison() -> None:
 
 
 def test_detect_installed_build_reads_bundle_metadata(tmp_path: Path) -> None:
-    app_path = _create_fake_app(tmp_path / "JamMate.app", version="0.2.0", lock_sha="abc123")
+    app_path = _create_fake_app(
+        tmp_path / "Frelixon JamMate.app", version="0.2.0", lock_sha="abc123"
+    )
     mod_file = app_path / "Contents" / "Resources" / "jammate" / "updater.py"
     mod_file.write_text("", encoding="utf-8")
 
@@ -146,7 +148,7 @@ def test_fetch_latest_release_resolves_github_assets_and_handles_404() -> None:
 
 def test_stage_release_update_fast_patch_and_full_fallback(tmp_path: Path) -> None:
     installed_app = _create_fake_app(
-        tmp_path / "Applications" / "JamMate.app",
+        tmp_path / "Applications" / "Frelixon JamMate.app",
         version="0.2.0",
         lock_sha="lock_v1",
     )
@@ -224,7 +226,7 @@ def test_stage_release_update_fast_patch_and_full_fallback(tmp_path: Path) -> No
 
     # 3. Different uv.lock hash forces full bundle update
     full_src = tmp_path / "full_src"
-    _create_fake_app(full_src / "JamMate.app", version="0.3.0", lock_sha="lock_v2")
+    _create_fake_app(full_src / "Frelixon JamMate.app", version="0.3.0", lock_sha="lock_v2")
     full_tar = tmp_path / "downloads" / FULL_ARCHIVE_NAME
     full_sha = _create_tar_gz(full_src, full_tar)
     manifest_full = ReleaseManifest(
@@ -251,12 +253,15 @@ def test_stage_release_update_fast_patch_and_full_fallback(tmp_path: Path) -> No
 
 
 def test_swap_script_and_update_controller_lifecycle(tmp_path: Path) -> None:
-    app_path = _create_fake_app(tmp_path / "JamMate.app", version="0.2.0", lock_sha="lock_1")
-    staged_path = tmp_path / "staged" / "JamMate.app"
+    app_path = _create_fake_app(
+        tmp_path / "Frelixon JamMate.app", version="0.2.0", lock_sha="lock_1"
+    )
+    staged_path = tmp_path / "staged" / "Frelixon JamMate.app"
     _create_fake_app(staged_path, version="0.2.1", lock_sha="lock_1")
 
     script = build_swap_shell_script(app_path, staged_path, wait_pid=12345)
     assert "WAIT_PID=12345" in script
+    assert "Frelixon JamMate.app" in script
     assert "/usr/bin/open" in script
     assert "with administrator privileges" in script
 

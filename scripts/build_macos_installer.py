@@ -1,10 +1,10 @@
-"""Build a standalone macOS `.pkg` installer (`JamMate-Full-Installer.pkg`) for USB sharing.
+"""Build a standalone macOS `.pkg` installer (`Frelixon-JamMate-Full-Installer.pkg`).
 
 Installs:
-1. `/Applications/JamMate.app` (standalone Apple Silicon bundle, owned by the active user so
-   subsequent in-app updates do not require administrator credentials).
+1. `/Applications/Frelixon JamMate.app` (standalone Apple Silicon bundle, owned by the active user
+   so subsequent in-app updates do not require administrator credentials).
 2. `~/Documents/Magenta/magenta-rt-v2/` (automatically seeded with `mrt2_base`, `musiccoca`, and
-   `spectrostream` weights when present, without copying them into `/Applications/JamMate.app`).
+   `spectrostream` weights when present, without copying into `/Applications/Frelixon JamMate.app`).
 
 Usage examples:
     uv run python scripts/build_macos_installer.py
@@ -32,8 +32,9 @@ from jammate.ai.model_manager import inspect_model_assets, resolve_magenta_root
 from jammate.updater import DEFAULT_GITHUB_REPO
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_FULL_PKG_NAME = "JamMate-Full-Installer.pkg"
-DEFAULT_APP_ONLY_PKG_NAME = "JamMate-Installer.pkg"
+DEFAULT_FULL_PKG_NAME = "Frelixon-JamMate-Full-Installer.pkg"
+DEFAULT_APP_ONLY_PKG_NAME = "Frelixon-JamMate-Installer.pkg"
+APP_BUNDLE_NAME = "Frelixon JamMate.app"
 MODEL_SEED_REL_DIR = (
     Path("Library") / "Application Support" / "JamMate" / "model-seed" / "magenta-rt-v2"
 )
@@ -96,7 +97,7 @@ if [ -z "$USER_HOME" ] && [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" 
     fi
 fi
 
-APP_TARGET="${INSTALL_ROOT}/Applications/JamMate.app"
+APP_TARGET="${INSTALL_ROOT}/Applications/Frelixon JamMate.app"
 if [ -d "$APP_TARGET" ]; then
     if [ "$(id -u)" -eq 0 ] && [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
         chown -R "${CONSOLE_USER}:staff" "$APP_TARGET" 2>/dev/null || true
@@ -130,16 +131,21 @@ exit 0
 
 
 def build_component_plist() -> list[dict[str, object]]:
-    """Return a non-relocatable component plist locking target to `/Applications/JamMate.app`."""
+    """Return a non-relocatable plist locking target to `/Applications/Frelixon JamMate.app`."""
     return [
         {
             "BundleHasStrictIdentifier": True,
             "BundleIsRelocatable": False,
             "BundleIsVersionChecked": True,
             "BundleOverwriteAction": "upgrade",
-            "RootRelativeBundlePath": "Applications/JamMate.app",
+            "RootRelativeBundlePath": "Applications/Frelixon JamMate.app",
         }
     ]
+
+
+def _to_installer_html(html_doc: str) -> str:
+    """Encode non-ASCII characters as HTML numeric entities for macOS `Installer.app`."""
+    return html_doc.encode("ascii", "xmlcharrefreplace").decode("ascii")
 
 
 def build_distribution_xml(
@@ -150,7 +156,7 @@ def build_distribution_xml(
 ) -> str:
     """Generate `Distribution.xml` enforcing Apple Silicon (`arm64`) and macOS 14.0+."""
     title = html.escape(
-        f"JamMate {version}" + (" (+ Magenta RT2 AI Model)" if include_models else "")
+        f"Frelixon JamMate {version}" + (" (+ Magenta RT2 AI Model)" if include_models else "")
     )
     pkg_ref = html.escape(component_pkg_filename)
     model_note = (
@@ -159,23 +165,30 @@ def build_distribution_xml(
         if include_models
         else "<li>Instaluje samą aplikację (tryb Groove Synth działa od razu bez wag AI).</li>"
     )
+    meta_head = (
+        '<head><meta charset="utf-8"/>'
+        '<meta http-equiv="Content-Type" content="text/html; charset=utf-8"/></head>'
+    )
+    body_style = (
+        'style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 13px;"'
+    )
     welcome_html = f"""<!DOCTYPE html>
-<html><body style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 13px;">
-<h2>Witaj w instalatorze JamMate {html.escape(version)}</h2>
+<html>{meta_head}<body {body_style}>
+<h2>Witaj w instalatorze Frelixon JamMate {html.escape(version)}</h2>
 <p>Ten pakiet zainstaluje lokalny zespół AI dla gitary elektrycznej i basu
 (Apple Silicon M1/M2/M3/M4):</p>
 <ul>
-  <li>Zainstaluje aplikację w <code>/Applications/JamMate.app</code>.</li>
+  <li>Zainstaluje aplikację w <code>/Applications/Frelixon JamMate.app</code>.</li>
   {model_note}
   <li>Ustawi uprawnienia tak, aby przyszłe aktualizacje przez przycisk <b>Update</b>
   w aplikacji działały jednym kliknięciem.</li>
 </ul>
 </body></html>"""
 
-    conclusion_html = """<!DOCTYPE html>
-<html><body style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 13px;">
+    conclusion_html = f"""<!DOCTYPE html>
+<html>{meta_head}<body {body_style}>
 <h2>Gotowe! Możesz grać.</h2>
-<p>Otwórz <b>JamMate</b> z folderu <b>Aplikacje</b> (Launchpad / Spotlight).</p>
+<p>Otwórz <b>Frelixon JamMate</b> z folderu <b>Aplikacje</b> (Launchpad / Spotlight).</p>
 <p>Podłącz gitarę lub bas przez interfejs USB, kliknij <b>START JAM</b> i zacznij grać.</p>
 <p>Gdy pojawią się poprawki, w prawym górnym rogu okna zobaczysz przycisk <b>Update</b>.</p>
 </body></html>"""
@@ -271,7 +284,7 @@ def stage_installer_tree(
     scripts_dir.mkdir(parents=True, exist_ok=True)
     resources_dir.mkdir(parents=True, exist_ok=True)
 
-    loader.copytree_fast(app_path, apps_dir / "JamMate.app")
+    loader.copytree_fast(app_path, apps_dir / APP_BUNDLE_NAME)
 
     if include_models:
         resolved_magenta = resolve_magenta_root(magenta_root)
@@ -303,12 +316,18 @@ def stage_installer_tree(
         include_models=include_models,
     )
     (resources_dir / "welcome.html").write_text(
-        _extract_embedded_html(raw_dist, "<!-- WELCOME_HTML_START", "WELCOME_HTML_END -->"),
-        encoding="utf-8",
+        _to_installer_html(
+            _extract_embedded_html(raw_dist, "<!-- WELCOME_HTML_START", "WELCOME_HTML_END -->")
+        ),
+        encoding="ascii",
     )
     (resources_dir / "conclusion.html").write_text(
-        _extract_embedded_html(raw_dist, "<!-- CONCLUSION_HTML_START", "CONCLUSION_HTML_END -->"),
-        encoding="utf-8",
+        _to_installer_html(
+            _extract_embedded_html(
+                raw_dist, "<!-- CONCLUSION_HTML_START", "CONCLUSION_HTML_END -->"
+            )
+        ),
+        encoding="ascii",
     )
     clean_dist = raw_dist.split("<!-- WELCOME_HTML_START")[0].rstrip() + "\n"
     distribution_xml_path = stage_dir / "Distribution.xml"
@@ -366,9 +385,9 @@ def build_macos_pkg(
     with tempfile.TemporaryDirectory(prefix="jammate_pkg_") as tmp:
         stage_dir = Path(tmp) / "stage"
         stage_label = (
-            "Klonowanie plików instalatora na APFS (JamMate.app + wagi mrt2_base)"
+            f"Klonowanie plików instalatora na APFS ({APP_BUNDLE_NAME} + wagi mrt2_base)"
             if include_models
-            else "Klonowanie plików instalatora na APFS (JamMate.app)"
+            else f"Klonowanie plików instalatora na APFS ({APP_BUNDLE_NAME})"
         )
         with _run_step(step_offset + 1, stage_label, watch_path=stage_dir):
             layout = stage_installer_tree(
@@ -508,7 +527,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         DEFAULT_FULL_PKG_NAME if include_models else DEFAULT_APP_ONLY_PKG_NAME
     )
 
-    progress.banner(f"JamMate v{version} — Budowanie instalatora pendrive ({pkg_name})")
+    progress.banner(f"Frelixon JamMate v{version} — Budowanie instalatora pendrive ({pkg_name})")
     overall_start = time.monotonic()
 
     with progress.step(1, total_steps, "Sprawdzanie konfiguracji i modelu AI mrt2_base"):
@@ -522,15 +541,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "`uv run mrt models init && uv run mrt models download mrt2_base`."
                 )
 
-    app_path = args.output_dir / "JamMate.app"
+    app_path = args.output_dir / app_mod.APP_BUNDLE_NAME
     if args.reuse_app and app_path.is_dir():
-        with progress.step(2, total_steps, "Użycie istniejącego dist/JamMate.app (--reuse-app)"):
+        with progress.step(
+            2, total_steps, f"Użycie istniejącego dist/{app_mod.APP_BUNDLE_NAME} (--reuse-app)"
+        ):
             pass
     else:
         with progress.step(
             2,
             total_steps,
-            "Budowanie samodzielnej aplikacji JamMate.app (Python 3.12 + MLX + C++20)",
+            f"Budowanie samodzielnej aplikacji {app_mod.APP_BUNDLE_NAME} "
+            "(Python 3.12 + MLX + C++20)",
             watch_path=app_path,
         ):
             app_path = app_mod.build_app_bundle(
@@ -543,7 +565,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 github_repo=args.repo,
             )
 
-    with progress.step(3, total_steps, "Weryfikacja struktury i podpisu cyfrowego JamMate.app"):
+    with progress.step(
+        3, total_steps, f"Weryfikacja struktury i podpisu cyfrowego {app_mod.APP_BUNDLE_NAME}"
+    ):
         bundle_errors = app_mod.verify_built_bundle(app_path)
         if bundle_errors:
             raise RuntimeError("Błąd walidacji bundla: " + "; ".join(bundle_errors))

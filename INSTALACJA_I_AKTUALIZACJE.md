@@ -1,6 +1,6 @@
-# JamMate — Instalacja z pendrive'a i automatyczne aktualizacje
+# Frelixon JamMate — Instalacja z pendrive'a i automatyczne aktualizacje
 
-Prosta instrukcja krok po kroku: jak przekazać JamMate koledze na pendrive (od razu z modelem AI `mrt2_base`), a potem jednym kliknięciem wysyłać mu poprawki przez przycisk **Update** w aplikacji.
+Prosta instrukcja krok po kroku: jak przekazać aplikację **Frelixon JamMate** koledze na pendrive (od razu z modelem AI `mrt2_base`), a potem jednym kliknięciem wysyłać mu poprawki przez przycisk **Update** w aplikacji.
 
 ---
 
@@ -25,24 +25,24 @@ make installer
 ```
 
 Co zrobi ta komenda?
-1. Zbuduje samodzielną aplikację `dist/JamMate.app` (ma w sobie własnego Pythona, Qt i biblioteki MLX — kolega **nie musi** niczego doinstalowywać).
-2. Zbuduje jeden plik instalatora **`dist/JamMate-Full-Installer.pkg`** (~4 GB), który zawiera zarówno aplikację, jak i pełny model AI `mrt2_base`.
+1. Zbuduje samodzielną aplikację `dist/Frelixon JamMate.app` (ma w sobie własnego Pythona, Qt i biblioteki MLX — kolega **nie musi** niczego doinstalowywać).
+2. Zbuduje jeden plik instalatora **`dist/Frelixon-JamMate-Full-Installer.pkg`** (~4 GB), który zawiera zarówno aplikację, jak i pełny model AI `mrt2_base`.
 
-Skopiuj ten jeden plik **`JamMate-Full-Installer.pkg`** na pendrive.
+Skopiuj ten jeden plik **`Frelixon-JamMate-Full-Installer.pkg`** na pendrive.
 
 *(Jeśli kiedyś będziesz chciał lekki instalator bez 3,6 GB wag modelu — np. tylko pod tryb Groove Synth — użyj `uv run python scripts/build_macos_installer.py --without-models`.)*
 
 ---
 
-## 3. Jak kolega instaluje JamMate z pendrive'a
+## 3. Jak kolega instaluje Frelixon JamMate z pendrive'a
 
 1. Podłącza pendrive do swojego Maca.
-2. Klika na plik `JamMate-Full-Installer.pkg` **prawym przyciskiem myszy** -> **Otwórz** (zamiast zwykłego dwukliku — to jednorazowy sposób na komunikat macOS o aplikacji spoza App Store).
+2. Klika na plik `Frelixon-JamMate-Full-Installer.pkg` **prawym przyciskiem myszy** -> **Otwórz** (zamiast zwykłego dwukliku — to jednorazowy sposób na komunikat macOS o aplikacji spoza App Store).
    - *Na najnowszym macOS Sequoia (15+):* jeśli pojawi się blokada, wystarczy wejść w **Ustawienia systemowe -> Prywatność i ochrona**, zjechać na dół i kliknąć **Otwórz mimo to**.
 3. Przechodzi instalator (*Dalej -> Zainstaluj*).
 
 **Co stanie się automatycznie w trakcie instalacji?**
-- Aplikacja trafi do **`/Applications/JamMate.app`** (właścicielem będzie konto kolegi, więc późniejsze aktualizacje nie będą pytać o hasło administratora).
+- Aplikacja trafi do **`/Applications/Frelixon JamMate.app`** (właścicielem będzie konto kolegi, więc późniejsze aktualizacje nie będą pytać o hasło administratora).
 - Model AI `mrt2_base` (~3,6 GB) zostanie automatycznie skopiowany do **`~/Documents/Magenta/magenta-rt-v2/`**.
 - Nagrania kolegi będą trafiać do bezpiecznego folderu **`~/Music/JamMate/Recordings/`** (dzięki czemu żadna aktualizacja ich nie skasuje).
 - Przy pierwszym uruchomieniu z Launchpada/Aplikacji i kliknięciu **START JAM** macOS zapyta o dostęp do mikrofonu (wejścia audio USB) — trzeba kliknąć **Pozwól**.

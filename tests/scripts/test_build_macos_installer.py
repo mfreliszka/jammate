@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import importlib.util
 import os
 import plistlib
@@ -37,7 +38,7 @@ def _make_minimal_app(app_path: Path) -> Path:
 def test_stage_installer_tree_and_postinstall_seeds_mrt2_base(tmp_path: Path) -> None:
     mod = _load_installer_script()
 
-    fake_app = _make_minimal_app(tmp_path / "dist" / "JamMate.app")
+    fake_app = _make_minimal_app(tmp_path / "dist" / "Frelixon JamMate.app")
     magenta_root = tmp_path / "src_magenta" / "magenta-rt-v2"
     populate_placeholder_model_assets(magenta_root, model_size="mrt2_base")
     (magenta_root / "models" / "mrt2_base").mkdir(parents=True, exist_ok=True)
@@ -54,7 +55,7 @@ def test_stage_installer_tree_and_postinstall_seeds_mrt2_base(tmp_path: Path) ->
     )
 
     plist_in_payload = (
-        layout.payload_root / "Applications" / "JamMate.app" / "Contents" / "Info.plist"
+        layout.payload_root / "Applications" / "Frelixon JamMate.app" / "Contents" / "Info.plist"
     )
     assert plist_in_payload.is_file()
     seed_root = layout.payload_root / mod.MODEL_SEED_REL_DIR
@@ -64,17 +65,32 @@ def test_stage_installer_tree_and_postinstall_seeds_mrt2_base(tmp_path: Path) ->
 
     comp_plist = plistlib.loads(layout.component_plist_path.read_bytes())
     assert comp_plist[0]["BundleIsRelocatable"] is False
-    assert comp_plist[0]["RootRelativeBundlePath"] == "Applications/JamMate.app"
+    assert comp_plist[0]["RootRelativeBundlePath"] == "Applications/Frelixon JamMate.app"
 
     dist_root = ET.fromstring(layout.distribution_xml_path.read_text(encoding="utf-8"))
     options = dist_root.find("options")
     assert options is not None
     assert options.attrib["hostArchitectures"] == "arm64"
 
+    welcome_bytes = (stage_dir / "resources" / "welcome.html").read_bytes()
+    conclusion_bytes = (stage_dir / "resources" / "conclusion.html").read_bytes()
+    assert welcome_bytes.isascii()
+    assert conclusion_bytes.isascii()
+    welcome_text = html.unescape(welcome_bytes.decode("ascii"))
+    conclusion_text = html.unescape(conclusion_bytes.decode("ascii"))
+    assert '<meta charset="utf-8"/>' in welcome_text
+    assert '<meta charset="utf-8"/>' in conclusion_text
+    assert "Frelixon JamMate" in welcome_text
+    assert "Frelixon JamMate" in conclusion_text
+    for expected in ("zespół", "aplikację", "przyszłe", "działały", "kliknięciem"):
+        assert expected in welcome_text
+    for expected in ("Możesz grać", "Podłącz"):
+        assert expected in conclusion_text
+
     # Run postinstall in a sandboxed root + target user home
     sandbox_root = tmp_path / "sandbox_install"
     (sandbox_root / "Applications").mkdir(parents=True)
-    (sandbox_root / "Applications" / "JamMate.app").mkdir(parents=True)
+    (sandbox_root / "Applications" / "Frelixon JamMate.app").mkdir(parents=True)
     # Move payload seed tree into sandbox_root as Installer would
     import shutil
 

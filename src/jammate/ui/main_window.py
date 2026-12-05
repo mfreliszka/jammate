@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from jammate import APP_DISPLAY_NAME
 from jammate.ai.base import AccompanimentStatus
 from jammate.ai.mrt import (
     default_mrt2_system_factory,
@@ -188,7 +189,7 @@ class MainWindow(QMainWindow):
             max_bpm=self._base_config.analysis.tempo.max_bpm,
         )
 
-        self.setWindowTitle("JamMate")
+        self.setWindowTitle(APP_DISPLAY_NAME)
         self.setMinimumWidth(460)
         icon_path = resolve_app_icon_path()
         if icon_path is not None:
@@ -209,19 +210,21 @@ class MainWindow(QMainWindow):
 
         # Title + version + update button + plain-language status header
         header_layout = QHBoxLayout()
-        title_label = QLabel("JamMate")
+        self.title_label = QLabel(APP_DISPLAY_NAME)
         title_font = QFont()
         title_font.setPointSize(18)
         title_font.setBold(True)
-        title_label.setFont(title_font)
+        self.title_label.setFont(title_font)
         self.version_label = QLabel(f"v{self._update_controller.snapshot.current_version}")
         self.version_label.setStyleSheet("color: #94a3b8; font-size: 12px;")
         self.update_button = QPushButton("Check Update")
-        self.update_button.setToolTip("Check GitHub Releases for a newer version of JamMate")
+        self.update_button.setToolTip(
+            f"Check GitHub Releases for a newer version of {APP_DISPLAY_NAME}"
+        )
         self.update_button.clicked.connect(self._on_update_button_clicked)
         self.status_label = QLabel("Ready")
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        header_layout.addWidget(title_label)
+        header_layout.addWidget(self.title_label)
         header_layout.addWidget(self.version_label)
         header_layout.addStretch(1)
         header_layout.addWidget(self.update_button)
@@ -1424,7 +1427,7 @@ class MainWindow(QMainWindow):
             self.update_button.setText("Up to date")
             self.update_button.setStyleSheet("")
             self.update_button.setToolTip(
-                f"JamMate v{snap.current_version} is up to date. Click to check again."
+                f"{APP_DISPLAY_NAME} v{snap.current_version} is up to date. Click to check again."
             )
         elif snap.status == UpdateStatus.AVAILABLE and snap.available_release is not None:
             rel = snap.available_release
@@ -1447,13 +1450,13 @@ class MainWindow(QMainWindow):
                 self.update_button.setToolTip("Stop Jam before installing the update.")
             elif snap.can_self_update:
                 self.update_button.setToolTip(
-                    f"Click to install JamMate v{rel.version} ({mode_label}) "
+                    f"Click to install {APP_DISPLAY_NAME} v{rel.version} ({mode_label}) "
                     f"and restart automatically.{notes_line}"
                 )
             else:
                 self.update_button.setToolTip(
-                    f"JamMate v{rel.version} is available (running from source checkout; "
-                    f"click to open release page).{notes_line}"
+                    f"{APP_DISPLAY_NAME} v{rel.version} is available (running from source "
+                    f"checkout; click to open release page).{notes_line}"
                 )
         elif snap.status == UpdateStatus.DOWNLOADING:
             if snap.total_bytes > 0:
@@ -1496,7 +1499,7 @@ class MainWindow(QMainWindow):
             self.update_button.setToolTip(
                 "Stop Jam before checking for updates."
                 if jamming
-                else "Check GitHub Releases for a newer version of JamMate"
+                else f"Check GitHub Releases for a newer version of {APP_DISPLAY_NAME}"
             )
             if not self._warming_up:
                 self.warmup_progress.setRange(0, 0)
@@ -1547,8 +1550,11 @@ def run_gui(
     if app is None:
         app = QApplication(sys.argv)
     icon_path = resolve_app_icon_path()
-    if icon_path is not None and isinstance(app, QApplication):
-        app.setWindowIcon(QIcon(str(icon_path)))
+    if isinstance(app, QApplication):
+        app.setApplicationName(APP_DISPLAY_NAME)
+        app.setApplicationDisplayName(APP_DISPLAY_NAME)
+        if icon_path is not None:
+            app.setWindowIcon(QIcon(str(icon_path)))
     window = MainWindow(
         config,
         session_factory=session_factory,

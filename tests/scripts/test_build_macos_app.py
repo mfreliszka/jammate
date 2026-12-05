@@ -91,12 +91,14 @@ def test_build_macos_app_check_and_bundle_assembly(
 
     dist_dir = tmp_path / "dist"
     assert mod.main(["--output-dir", str(dist_dir), "--dev-launcher", "--no-sign"]) == 0
-    app_path = dist_dir / "JamMate.app"
+    app_path = dist_dir / "Frelixon JamMate.app"
     assert app_path.is_dir()
     assert mod.verify_built_bundle(app_path) == ()
 
     info = plistlib.loads((app_path / "Contents" / "Info.plist").read_bytes())
     assert info["CFBundleIdentifier"] == "com.jammate.app"
+    assert info["CFBundleName"] == "Frelixon JamMate"
+    assert info["CFBundleDisplayName"] == "Frelixon JamMate"
     assert info["CFBundleIconFile"] == "JamMate"
     assert (app_path / "Contents" / "PkgInfo").read_text(encoding="utf-8") == "APPL????"
     assert (app_path / "Contents" / "MacOS" / "JamMate").is_file()
