@@ -49,6 +49,27 @@ def midi_to_name(midi_note: MidiNote) -> str:
     return f"{NOTE_NAMES[pitch_class]}{octave - 1}"
 
 
+def midi_to_pitch_class_name(midi_note: MidiNote) -> str:
+    """Pitch-class name without MIDI octave digit: 40 → "E", 42 → "F#"."""
+    return NOTE_NAMES[_checked_midi_note(midi_note) % SEMITONES_PER_OCTAVE]
+
+
+def format_note_or_chord(midi_note: MidiNote, chord_type: str | None = None) -> str:
+    """Format a clean musician-facing note or chord label without confusing MIDI octave digits.
+
+    - Single notes (`None` / `"single"`): `"E"`, `"F"`, `"C"`
+    - Power chords (`"power"`): `"E5"`, `"F5"`, `"C5"`
+    - Major triads (`"major"`): `"E"`, `"F"`, `"C"`
+    - Minor triads (`"minor"`): `"Em"`, `"Fm"`, `"Cm"`
+    """
+    root = midi_to_pitch_class_name(midi_note)
+    if chord_type == "power":
+        return f"{root}5"
+    if chord_type == "minor":
+        return f"{root}m"
+    return root
+
+
 def name_to_midi(name: str) -> MidiNote:
     """Parse a note name: "E2" → 40, "F#2" and "Gb2" → 42. The letter may be lowercase."""
     match = _NAME_PATTERN.fullmatch(name.strip())

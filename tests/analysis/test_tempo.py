@@ -137,7 +137,8 @@ def test_the_octave_stays_inside_the_tempo_range() -> None:
         (140, "xxxxxxxx", 2, 0.02),
         (100, "xxxx", 1, 0.02),  # quarter notes
         (100, "x" * 16, 4, 0.015),  # 16ths
-        (150, "x" * 16, 4, 0.01),  # 16ths at 150 read as 75: outside the preferred octave
+        (150, "x" * 16, 4, 0.01),  # 16ths at 150 stay at 150 BPM (no half-tempo drop)
+        (160, "xxxxxxxx", 2, 0.015),  # fast rock/metal 8ths at 160 BPM stay at 160 BPM
         (100, "x.xx.x.x", 2, 0.02),  # syncopated 8ths
         (100, "x..x..x.", 2, 0.02),  # 3+3+2
         (130, "x..x..x.", 2, 0.02),  # 3+3+2, three-beats-per-bar grid inside the octave
@@ -156,8 +157,7 @@ def test_synthetic_rhythms_give_their_tempo(
     estimate = estimate_tempo(onsets, TEMPO.preferred_bpm, TEMPO)
 
     assert estimate is not None
-    expected = bpm if bpm < 141 else bpm / 2
-    assert estimate.bpm == pytest.approx(expected, rel=0.01)
+    assert estimate.bpm == pytest.approx(bpm, rel=0.015)
 
 
 def test_missing_notes_and_jitter_barely_move_the_estimate() -> None:

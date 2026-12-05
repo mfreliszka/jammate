@@ -171,3 +171,141 @@ def test_playing_state_drums_and_ai_stop_within_4_to_6_seconds_after_last_pluck(
     assert ai_entry.entry_bar == 3  # First entry bar is preserved for offline summary telemetry
     total_stop_seconds = stopped_at_seconds + (6.0 * 60.0 / 100.0)
     assert 4.0 <= total_stop_seconds <= 6.0
+
+
+@pytest.mark.parametrize("instrument", ["guitar", "bass"])
+def test_groove_synth_follows_non_diatonic_e_f_c_riff_without_key_snapping(
+    instrument: str,
+) -> None:
+    from jammate.analysis.notes import NOTE_NAMES, hz_to_midi
+
+    synth = GrooveAccompanimentSynthesizer(
+        instrument=instrument,  # type: ignore[arg-type]
+        style="stoner_rock",
+        sample_rate_hz=48_000,
+    )
+    clock = BeatClockSnapshot(anchor_frame=0.0, bpm=120.0, beats_per_bar=4, sample_rate_hz=48_000)
+
+    seq = (
+        [("E", 40), ("F", 41), ("C", 48)]
+        if instrument == "guitar"
+        else [("E", 28), ("F", 29), ("C", 36)]
+    )
+    fmin, fmax = (35.0, 400.0) if instrument == "guitar" else (75.0, 1000.0)
+
+    cursor = 0
+    for expected_name, midi_note in seq:
+        st = MusicalState(
+            current_note=midi_note,
+            bpm=120.0,
+            tempo_locked=True,
+            tempo_confidence=0.92,
+            bar=2,
+            beat=1,
+            beat_phase=0.0,
+            intensity=0.70,
+            playing_state=PlayingState.PLAYING,
+            estimated_key="E",
+            estimated_mode="minor",
+            harmonic_confidence=0.85,
+        )
+        synth.update_context(st, clock)
+        audio = synth.render_chunk(96_000, gate_gain=1.0, start_frame=cursor)
+        cursor += 96_000
+
+        mono = audio.mean(axis=1).astype(np.float64)
+        spec = np.abs(np.fft.rfft(mono * np.hanning(len(mono)), n=32_768)) ** 2
+        freqs = np.fft.rfftfreq(32_768, 1.0 / 48_000.0)
+        mask = (freqs >= fmin) & (freqs <= fmax)
+        chroma = np.zeros(12, dtype=np.float64)
+        for f, p in zip(freqs[mask], spec[mask], strict=True):
+            chroma[hz_to_midi(float(f)) % 12] += p
+        dominant = NOTE_NAMES[int(np.argmax(chroma))]
+        assert dominant == expected_name
+
+
+@pytest.mark.parametrize("style", ["rock", "stoner_rock", "metal", "blues", "funk", "shoegaze"])
+def test_groove_synth_ai_guitar_has_electric_guitar_presence_not_organ_sine(style: str) -> None:
+    """AI Rhythm Guitar (`instrument='bass'`) must have real amp crunch in 600..3500 Hz."""
+    synth = GrooveAccompanimentSynthesizer(
+        instrument="bass",
+        style=style,
+        sample_rate_hz=48_000,
+    )
+    clock = BeatClockSnapshot(anchor_frame=0.0, bpm=120.0, beats_per_bar=4, sample_rate_hz=48_000)
+    st = MusicalState(
+        current_note=28,
+        recent_notes=(28, 28, 31, 33),
+        bpm=120.0,
+        tempo_locked=True,
+        tempo_confidence=0.92,
+        bar=2,
+        beat=1,
+        beat_phase=0.0,
+        intensity=0.70,
+        playing_state=PlayingState.PLAYING,
+        estimated_key="E",
+        estimated_mode="minor",
+        harmonic_confidence=0.85,
+    )
+    synth.update_context(st, clock)
+
+    audio = np.vstack(
+        [synth.render_chunk(3_840, gate_gain=1.0, start_frame=i * 3_840) for i in range(20)]
+    )
+    mono = audio.mean(axis=1).astype(np.float64)
+    spec = np.abs(np.fft.rfft(mono * np.hanning(len(mono)))) ** 2
+    freqs = np.fft.rfftfreq(len(mono), 1.0 / 48_000.0)
+    total_energy = float(np.sum(spec) + 1e-12)
+    centroid_hz = float(np.sum(freqs * spec) / total_energy)
+    sub_ratio = float(np.sum(spec[freqs < 100.0]) / total_energy)
+    presence_ratio = float(np.sum(spec[(freqs >= 600.0) & (freqs <= 3_500.0)]) / total_energy)
+
+    assert centroid_hz >= 850.0, (
+        f"{style} guitar centroid too low (organ-like): {centroid_hz:.0f} Hz"
+    )
+    assert presence_ratio >= 0.45, (
+        f"{style} guitar 600-3500 Hz presence too low: {presence_ratio:.2%}"
+    )
+    assert sub_ratio <= 0.12, (
+        f"{style} guitar bleeds too much into sub-100 Hz bass: {sub_ratio:.2%}"
+    )
+
+
+@pytest.mark.parametrize("style", ["rock", "stoner_rock", "metal", "blues", "funk", "shoegaze"])
+def test_groove_synth_guitar_mode_has_electric_guitar_presence_not_organ_sine(style: str) -> None:
+    """When playing bass, AI guitar must have bright electric-guitar crunch, not a 140 Hz organ."""
+    synth = GrooveAccompanimentSynthesizer(
+        instrument="bass",
+        style=style,
+        sample_rate_hz=48_000,
+    )
+    clock = BeatClockSnapshot(anchor_frame=0.0, bpm=120.0, beats_per_bar=4, sample_rate_hz=48_000)
+    st = MusicalState(
+        current_note=28,
+        recent_notes=(28,),
+        bpm=120.0,
+        tempo_locked=True,
+        tempo_confidence=0.92,
+        bar=2,
+        beat=1,
+        beat_phase=0.0,
+        intensity=0.72,
+        playing_state=PlayingState.PLAYING,
+        estimated_key="E",
+        estimated_mode="minor",
+    )
+    synth.update_context(st, clock)
+    audio = np.vstack(
+        [synth.render_chunk(3_840, gate_gain=1.0, start_frame=i * 3_840) for i in range(16)]
+    )
+    mono = audio.mean(axis=1).astype(np.float64)
+    spec = np.abs(np.fft.rfft(mono * np.hanning(len(mono)))) ** 2
+    freqs = np.fft.rfftfreq(len(mono), 1.0 / 48_000.0)
+    band = (freqs >= 60.0) & (freqs <= 8_000.0)
+    total = float(np.sum(spec[band])) + 1e-12
+    centroid_hz = float(np.sum(freqs[band] * spec[band]) / total)
+    presence_ratio = float(np.sum(spec[(freqs >= 600.0) & (freqs <= 3_500.0)]) / total)
+
+    assert centroid_hz >= 750.0
+    assert presence_ratio >= 0.40

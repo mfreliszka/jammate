@@ -84,16 +84,34 @@ uv run mrt models download mrt2_base
 uv run python scripts/build_macos_app.py --check
 ```
 
-### Step 3: Build & Launch `dist/JamMate.app`
+### Step 3: Build & Launch `dist/JamMate.app` (Standalone Apple Silicon Bundle)
 ```bash
 make app
 open dist/JamMate.app
 ```
-*(Pass `--copy-models` to `scripts/build_macos_app.py` to embed full model directories inside `Contents/Resources/magenta-rt-v2` rather than symlinking `~/Documents/Magenta/magenta-rt-v2`.)*
+*(Builds a self-contained `JamMate.app` with relocatable Python 3.12, pruned PySide6, MLX, and a compiled `arm64` Mach-O launcher. Pass `--dev-launcher` to `scripts/build_macos_app.py` for a lightweight `.venv` wrapper, or `--package-release` to generate GitHub Releases update tarballs + `release-manifest.json`.)*
 
 ---
 
-## 4. Installing & Running on Another Apple Silicon Mac
+## 4. Sharing on a USB Pendrive & In-App Self-Updates
+
+- **Pendrive `.pkg` installer (includes `mrt2_base` AI model automatically):**
+  ```bash
+  make installer
+  ```
+  Produces `dist/JamMate-Full-Installer.pkg` (~4 GB), which installs `/Applications/JamMate.app` and seeds `mrt2_base`, `musiccoca`, and `spectrostream` into `~/Documents/Magenta/magenta-rt-v2/`. See [INSTALACJA_I_AKTUALIZACJE.md](../INSTALACJA_I_AKTUALIZACJE.md) for the concise Polish end-user guide.
+
+- **Publishing an update for the in-app `Update` button:**
+  ```bash
+  make bump VERSION=0.1.1
+  git add -A && git commit -m "Release v0.1.1"
+  git tag v0.1.1 && git push origin master --tags
+  ```
+  GitHub Actions (`.github/workflows/release.yml`) builds and publishes both a fast ~2 MB code patch (`JamMate-patch-arm64.tar.gz`) and a full fallback bundle (`JamMate-macos-arm64.tar.gz`).
+
+---
+
+## 5. Installing & Running From Source on Another Apple Silicon Mac
 
 1. **Install `uv`:**
    ```bash

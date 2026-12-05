@@ -1,0 +1,77 @@
+name: Release (macOS Apple Silicon)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.2.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Standalone JamMate.app & Publish GitHub Release
+    runs-on: macos-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+      MAGENTA_HOME: /tmp/jammate-ci-no-weights
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Verify Apple Silicon (arm64) runner
+        run: |
+          uname -a
+          test "$(uname -m)" = "arm64"
+
+      - name: Install uv & Python 3.12
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Sync locked Python 3.12 environment
+        run: uv sync --locked
+
+      - name: Run full engineering quality gate
+        run: make check
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_VER="${{ inputs.version }}"
+          else
+            RAW_VER="${GITHUB_REF_NAME}"
+          fi
+          CLEAN_VER="${RAW_VER#v}"
+          CLEAN_VER="${CLEAN_VER#V}"
+          echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build standalone JamMate.app & release update archives
+        run: |
+          uv run python scripts/build_macos_app.py \
+            --output-dir dist \
+            --package-release \
+            --version "${{ steps.meta.outputs.version }}" \
+            --repo "${{ github.repository }}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: JamMate ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/release-manifest.json
+            dist/JamMate-patch-arm64.tar.gz
+            dist/JamMate-macos-arm64.tar.gz
+            dist/SHA256SUMS.txt

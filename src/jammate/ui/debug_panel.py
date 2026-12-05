@@ -47,7 +47,7 @@ class DebugDiagnostics:
     ai_status: str = "disabled"
     ai_backend: str = "hybrid"
     ai_role: str = "silent"
-    ai_model_size: str = "mrt2_small"
+    ai_model_size: str = "mrt2_base"
     ai_assets_summary: str = "unchecked"
     ai_buffer_seconds: float = 0.0
     ai_ms_per_frame: float = 0.0

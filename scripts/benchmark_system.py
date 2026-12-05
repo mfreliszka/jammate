@@ -228,7 +228,7 @@ def _bench_accompaniment(*, include_mlx: bool) -> dict[str, dict[str, float]]:
             mrt_cfg = AccompanimentConfig(
                 enabled=True,
                 backend="mrt2",
-                model_size="mrt2_small",
+                model_size="mrt2_base",
                 style="stoner_rock",
                 chunk_frames=4,
             )
@@ -245,7 +245,7 @@ def _bench_accompaniment(*, include_mlx: bool) -> dict[str, dict[str, float]]:
                     )
                     mrt_engine.generate_chunk(4)
                 mrt_ms = (time.perf_counter() - t0) * 1000.0 / (6 * 4)
-                results["mrt2_small_mlx"] = {
+                results["mrt2_base_mlx"] = {
                     "ms_per_40ms_frame": round(mrt_ms, 2),
                     "rtf": round(mrt_ms / 40.0, 3),
                 }
@@ -256,7 +256,7 @@ def _bench_accompaniment(*, include_mlx: bool) -> dict[str, dict[str, float]]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run JamMate system & DSP benchmarks.")
-    parser.add_argument("--include-mlx", action="store_true", help="Also benchmark mrt2_small MLX.")
+    parser.add_argument("--include-mlx", action="store_true", help="Also benchmark mrt2_base MLX.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
 

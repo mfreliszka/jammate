@@ -64,140 +64,126 @@ STYLE_PRESETS: dict[StyleFamily, StylePreset] = {
     "rock": StylePreset(
         name="rock",
         label="Rock",
-        prompt="solo electric bass guitar, clean fingerstyle rock bassline, no drums, no guitar",
+        prompt=(
+            "solo electric bass guitar, warm punchy fingerstyle rock bassline, no drums, no guitar"
+        ),
         bass_prompt=(
-            "solo electric bass guitar, clean fingerstyle rock bassline, no drums, no guitar"
+            "solo electric bass guitar, warm punchy fingerstyle rock bassline, no drums, no guitar"
         ),
-        guitar_prompt=(
-            "solo electric rhythm guitar chords, clean rock rhythm guitar, no drums, no bass"
-        ),
+        guitar_prompt=("overdriven electric guitar riff, crunchy rock guitar amp, no drums"),
         drum_family="rock",
         fill_every_bars=8,
         density=0.55,
         swing=0.0,
-        musiccoca_cfg_range=(3.2, 4.2),
-        notes_cfg_range=(1.4, 0.5),
-        drums_cfg=5.0,
-        temperature_range=(1.05, 1.38),
-        top_k_range=(24, 48),
+        musiccoca_cfg_range=(2.6, 3.4),
+        notes_cfg_range=(5.2, 2.4),
+        drums_cfg=6.0,
+        temperature_range=(0.85, 1.06),
+        top_k_range=(20, 36),
     ),
     "stoner_rock": StylePreset(
         name="stoner_rock",
         label="Stoner Rock",
-        prompt="solo heavy fuzz bass guitar, warm slow stoner rock bassline, no drums, no guitar",
+        prompt=(
+            "solo heavy fuzz electric bass guitar, warm stoner rock bassline, no drums, no guitar"
+        ),
         bass_prompt=(
-            "solo heavy fuzz bass guitar, warm slow stoner rock bassline, no drums, no guitar"
+            "solo heavy fuzz electric bass guitar, warm stoner rock bassline, no drums, no guitar"
         ),
-        guitar_prompt=(
-            "solo heavy fuzz electric rhythm guitar chords, warm stoner rock guitar, "
-            "no drums, no bass"
-        ),
+        guitar_prompt=("heavy fuzz electric guitar riff, stoner rock guitar amp, no drums"),
         drum_family="stoner_rock",
         fill_every_bars=8,
         density=0.50,
         swing=0.0,
-        musiccoca_cfg_range=(3.4, 4.4),
-        notes_cfg_range=(1.5, 0.6),
-        drums_cfg=5.0,
-        temperature_range=(1.05, 1.35),
-        top_k_range=(24, 48),
+        musiccoca_cfg_range=(2.8, 3.6),
+        notes_cfg_range=(5.2, 2.5),
+        drums_cfg=6.0,
+        temperature_range=(0.85, 1.05),
+        top_k_range=(20, 36),
     ),
     "shoegaze": StylePreset(
         name="shoegaze",
         label="Shoegaze",
         prompt=(
-            "solo melodic post-punk electric bass guitar, warm chorus shoegaze bassline, "
-            "no drums, no guitar"
+            "solo melodic electric bass guitar, warm chorus shoegaze bassline, no drums, no guitar"
         ),
         bass_prompt=(
-            "solo melodic post-punk electric bass guitar, warm chorus shoegaze bassline, "
-            "no drums, no guitar"
+            "solo melodic electric bass guitar, warm chorus shoegaze bassline, no drums, no guitar"
         ),
-        guitar_prompt=(
-            "solo dreamy reverb chorus electric rhythm guitar chords, lush shoegaze guitar, "
-            "no drums, no bass"
-        ),
+        guitar_prompt=("overdriven electric guitar riff, shoegaze guitar amp, no drums"),
         drum_family="shoegaze",
         fill_every_bars=8,
         density=0.55,
         swing=0.0,
-        musiccoca_cfg_range=(3.2, 4.2),
-        notes_cfg_range=(1.4, 0.5),
-        drums_cfg=5.0,
-        temperature_range=(1.05, 1.38),
-        top_k_range=(24, 48),
+        musiccoca_cfg_range=(2.8, 3.6),
+        notes_cfg_range=(5.0, 2.4),
+        drums_cfg=6.0,
+        temperature_range=(0.86, 1.08),
+        top_k_range=(20, 36),
     ),
     "blues": StylePreset(
         name="blues",
         label="Blues",
         prompt=(
-            "solo warm fingerstyle blues bass guitar, walking shuffle bassline, no drums, no guitar"
+            "solo warm fingerstyle electric blues bass guitar, steady bassline, no drums, no guitar"
         ),
         bass_prompt=(
-            "solo warm fingerstyle blues bass guitar, walking shuffle bassline, no drums, no guitar"
+            "solo warm fingerstyle electric blues bass guitar, steady bassline, no drums, no guitar"
         ),
-        guitar_prompt=(
-            "solo warm clean blues electric rhythm guitar chords, vintage blues guitar, "
-            "no drums, no bass"
-        ),
+        guitar_prompt=("crisp electric blues guitar riff, vintage tube guitar amp, no drums"),
         drum_family="blues",
         fill_every_bars=8,
         density=0.45,
         swing=DEFAULT_BLUES_SWING,
-        musiccoca_cfg_range=(3.0, 4.0),
-        notes_cfg_range=(1.4, 0.5),
-        drums_cfg=5.0,
-        temperature_range=(1.05, 1.38),
-        top_k_range=(24, 48),
+        musiccoca_cfg_range=(2.6, 3.4),
+        notes_cfg_range=(5.0, 2.4),
+        drums_cfg=6.0,
+        temperature_range=(0.85, 1.06),
+        top_k_range=(20, 36),
     ),
     "funk": StylePreset(
         name="funk",
         label="Funk",
         prompt=(
-            "solo clean syncopated funk electric bass guitar groove, fingerstyle bassline, "
+            "solo clean punchy electric funk bass guitar groove, fingerstyle bassline, "
             "no drums, no guitar"
         ),
         bass_prompt=(
-            "solo clean syncopated funk electric bass guitar groove, fingerstyle bassline, "
+            "solo clean punchy electric funk bass guitar groove, fingerstyle bassline, "
             "no drums, no guitar"
         ),
-        guitar_prompt=(
-            "solo clean funky muted electric rhythm guitar chords, tight funk guitar, "
-            "no drums, no bass"
-        ),
+        guitar_prompt=("clean percussive electric funk guitar riff, guitar amp, no drums"),
         drum_family="funk",
         fill_every_bars=8,
         density=0.70,
         swing=0.0,
-        musiccoca_cfg_range=(3.2, 4.2),
-        notes_cfg_range=(1.4, 0.5),
-        drums_cfg=5.0,
-        temperature_range=(1.08, 1.42),
-        top_k_range=(24, 52),
+        musiccoca_cfg_range=(2.6, 3.4),
+        notes_cfg_range=(5.2, 2.4),
+        drums_cfg=6.0,
+        temperature_range=(0.86, 1.08),
+        top_k_range=(20, 36),
     ),
     "metal": StylePreset(
         name="metal",
         label="Metal",
         prompt=(
-            "solo tight heavy metal electric bass guitar, low aggressive bassline, "
-            "no drums, no guitar"
+            "solo tight heavy metal electric bass guitar, punchy low bassline, no drums, no guitar"
         ),
         bass_prompt=(
-            "solo tight heavy metal electric bass guitar, low aggressive bassline, "
-            "no drums, no guitar"
+            "solo tight heavy metal electric bass guitar, punchy low bassline, no drums, no guitar"
         ),
         guitar_prompt=(
-            "solo palm-muted distorted heavy metal rhythm guitar power chords, no drums, no bass"
+            "palm-muted high-gain electric metal guitar riff, distorted guitar amp, no drums"
         ),
         drum_family="metal",
         fill_every_bars=8,
         density=0.80,
         swing=0.0,
-        musiccoca_cfg_range=(3.5, 4.5),
-        notes_cfg_range=(1.5, 0.6),
-        drums_cfg=5.0,
-        temperature_range=(1.05, 1.35),
-        top_k_range=(20, 44),
+        musiccoca_cfg_range=(2.8, 3.6),
+        notes_cfg_range=(5.4, 2.6),
+        drums_cfg=6.0,
+        temperature_range=(0.84, 1.04),
+        top_k_range=(18, 32),
     ),
 }
 
@@ -221,11 +207,17 @@ def map_follow_improvise(
     preset: StylePreset,
     follow_improvise: float,
     intensity: float = 0.5,
+    *,
+    instrument: Instrument = "guitar",
 ) -> FollowImproviseMapping:
     """Map product parameter `follow_improvise` (`0.0..1.0`) and `intensity` (`0.0..1.0`).
 
     At `0.0` (Follow): high `notes_cfg`, lower temperature, smaller `top_k`, standard fill rate.
     At `1.0` (Improvise): lower `notes_cfg`, higher temperature, wider `top_k`, more frequent fills.
+
+    When `instrument == "bass"` (AI plays **Electric Guitar**), `musiccoca_cfg` is boosted above
+    `notes_cfg` (`5.2..6.2` vs `3.6..2.1`) so Magenta RT2 locks firmly onto electric guitar amp
+    timbre rather than defaulting to its polyphonic piano/organ prior on held chords.
     """
     if not 0.0 <= follow_improvise <= 1.0:
         raise ValueError("follow_improvise must be between 0.0 and 1.0")
@@ -233,8 +225,14 @@ def map_follow_improvise(
     inten = _clamp(float(intensity), 0.0, 1.0)
 
     raw_musiccoca = _lerp(preset.musiccoca_cfg_range[0], preset.musiccoca_cfg_range[1], t)
-    musiccoca_cfg = _clamp(raw_musiccoca + 0.5 * (inten - 0.5), -1.0, 7.0)
-    notes_cfg = _clamp(_lerp(preset.notes_cfg_range[0], preset.notes_cfg_range[1], t), -1.0, 7.0)
+    if instrument == "bass":
+        musiccoca_cfg = _clamp(raw_musiccoca + 2.4 + 0.4 * (inten - 0.5), 4.8, 6.6)
+        notes_cfg = _clamp(_lerp(3.6, 2.1, t), 1.5, 4.0)
+    else:
+        musiccoca_cfg = _clamp(raw_musiccoca + 0.5 * (inten - 0.5), -1.0, 7.0)
+        notes_cfg = _clamp(
+            _lerp(preset.notes_cfg_range[0], preset.notes_cfg_range[1], t), -1.0, 7.0
+        )
     raw_temp = _lerp(preset.temperature_range[0], preset.temperature_range[1], t)
     temperature = _clamp(raw_temp + 0.06 * (inten - 0.5), 0.5, 2.0)
     top_k = round(_lerp(float(preset.top_k_range[0]), float(preset.top_k_range[1]), t))

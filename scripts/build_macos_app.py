@@ -8,13 +8,20 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import fnmatch
+import hashlib
+import json
 import os
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
+import tarfile
 import tempfile
+import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +29,15 @@ from pathlib import Path
 from jammate.ai.model_manager import resolve_magenta_root
 from jammate.drums.sampler import KIT_FILENAMES
 from jammate.native.kernels import CPP_SOURCE_PATH, DYLIB_PATH, compile_native_extension
+from jammate.updater import (
+    BUILD_INFO_FILENAME,
+    DEFAULT_GITHUB_REPO,
+    FULL_ARCHIVE_NAME,
+    MANIFEST_FILENAME,
+    PATCH_ARCHIVE_NAME,
+    ReleaseManifest,
+    compute_file_sha256,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_BUNDLE_NAME = "JamMate.app"
@@ -394,18 +410,493 @@ def _launcher_script(python_executable: str) -> str:
     return f"""#!/bin/bash
 set -euo pipefail
 CONTENTS_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_DIR="$(cd "$CONTENTS_DIR/.." && pwd)"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
-export PYTHONPATH="$RESOURCES_DIR${{PYTHONPATH:+:$PYTHONPATH}}"
+export JAMMATE_APP_BUNDLE="$APP_DIR"
 export JAMMATE_RESOURCES_DIR="$RESOURCES_DIR"
+export PYTHONPATH="$RESOURCES_DIR${{PYTHONPATH:+:$PYTHONPATH}}"
 if [ -z "${{MAGENTA_HOME:-}}" ]; then
-    if [ -d "$RESOURCES_DIR/magenta-rt-v2" ]; then
-        export MAGENTA_HOME="$RESOURCES_DIR"
-    elif [ -d "$HOME/Documents/Magenta/magenta-rt-v2" ]; then
+    if [ -d "$HOME/Documents/Magenta/magenta-rt-v2" ]; then
         export MAGENTA_HOME="$HOME/Documents/Magenta"
+    elif [ -d "$RESOURCES_DIR/magenta-rt-v2" ]; then
+        export MAGENTA_HOME="$RESOURCES_DIR"
     fi
 fi
 exec "{python_executable}" -m jammate.main "$@"
 """
+
+
+MACOS_LAUNCHER_CPP_SOURCE = r"""
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <iostream>
+#include <mach-o/dyld.h>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+using PyBytesMainFn = int (*)(int, char**);
+
+bool dir_exists(const fs::path& p) {
+    std::error_code ec;
+    return fs::is_directory(p, ec);
+}
+
+void set_env_if_unset(const char* key, const std::string& value) {
+    const char* existing = std::getenv(key);
+    if (existing == nullptr || existing[0] == '\0') {
+        setenv(key, value.c_str(), 1);
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    uint32_t buf_size = 0;
+    _NSGetExecutablePath(nullptr, &buf_size);
+    std::vector<char> raw_buf(buf_size + 1, '\0');
+    if (_NSGetExecutablePath(raw_buf.data(), &buf_size) != 0) {
+        std::cerr << "JamMate launcher error: _NSGetExecutablePath failed\n";
+        return 1;
+    }
+
+    std::error_code ec;
+    fs::path exe_path = fs::canonical(raw_buf.data(), ec);
+    if (ec) {
+        exe_path = fs::path(raw_buf.data());
+    }
+
+    fs::path contents_dir = exe_path.parent_path().parent_path();
+    fs::path app_dir = contents_dir.parent_path();
+    fs::path resources_dir = contents_dir / "Resources";
+    fs::path python_home = resources_dir / "python";
+    fs::path site_packages = python_home / "lib" / "python3.12" / "site-packages";
+    fs::path qt_plugins = site_packages / "PySide6" / "Qt" / "plugins";
+    fs::path libpython = python_home / "lib" / "libpython3.12.dylib";
+
+    setenv("JAMMATE_APP_BUNDLE", app_dir.c_str(), 1);
+    setenv("JAMMATE_RESOURCES_DIR", resources_dir.c_str(), 1);
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("PYTHONDONTWRITEBYTECODE", "1", 1);
+    setenv("PYTHONHOME", python_home.c_str(), 1);
+    setenv("PYTHONPATH", (resources_dir.string() + ":" + site_packages.string()).c_str(), 1);
+    if (dir_exists(qt_plugins)) {
+        setenv("QT_PLUGIN_PATH", qt_plugins.c_str(), 1);
+    }
+
+    const char* home_env = std::getenv("HOME");
+    if (home_env != nullptr && home_env[0] != '\0') {
+        fs::path user_magenta = fs::path(home_env) / "Documents" / "Magenta";
+        if (dir_exists(user_magenta / "magenta-rt-v2")) {
+            set_env_if_unset("MAGENTA_HOME", user_magenta.string());
+        }
+    }
+    if (dir_exists(resources_dir / "magenta-rt-v2")) {
+        set_env_if_unset("MAGENTA_HOME", resources_dir.string());
+    }
+
+    void* handle = dlopen(libpython.c_str(), RTLD_NOW | RTLD_GLOBAL);
+    if (handle == nullptr) {
+        std::cerr << "JamMate launcher error: dlopen(" << libpython << ") failed: "
+                  << (dlerror() ? dlerror() : "unknown") << "\n";
+        return 1;
+    }
+
+    auto py_bytes_main = reinterpret_cast<PyBytesMainFn>(dlsym(handle, "Py_BytesMain"));
+    if (py_bytes_main == nullptr) {
+        std::cerr << "JamMate launcher error: Py_BytesMain symbol not found\n";
+        return 1;
+    }
+
+    std::string prog_name = exe_path.string();
+    std::string dash_m = "-m";
+    std::string module_name = "jammate.main";
+    std::vector<char*> py_argv;
+    py_argv.push_back(prog_name.data());
+    py_argv.push_back(dash_m.data());
+    py_argv.push_back(module_name.data());
+    for (int i = 1; i < argc; ++i) {
+        if (std::strncmp(argv[i], "-psn_", 5) == 0) {
+            continue;
+        }
+        py_argv.push_back(argv[i]);
+    }
+    py_argv.push_back(nullptr);
+
+    return py_bytes_main(static_cast<int>(py_argv.size() - 1), py_argv.data());
+}
+"""
+
+_DEV_PACKAGE_PATTERNS: tuple[str, ...] = (
+    "pytest",
+    "pytest-*",
+    "_pytest",
+    "pyright",
+    "pyright-*",
+    "ruff",
+    "ruff-*",
+    "pluggy",
+    "pluggy-*",
+    "iniconfig",
+    "iniconfig-*",
+    "jammate",
+    "jammate-*",
+    "*.egg-info",
+    "__pycache__",
+    "*.pyc",
+    "*.pyo",
+)
+
+_STDLIB_PRUNE_NAMES: frozenset[str] = frozenset(
+    {
+        "__pycache__",
+        "test",
+        "tests",
+        "idlelib",
+        "tkinter",
+        "turtledemo",
+        "ensurepip",
+    }
+)
+
+_PYSIDE6_REMOVE_EXACT: tuple[str, ...] = (
+    "Assistant.app",
+    "Designer.app",
+    "Linguist.app",
+    "doc",
+    "include",
+    "glue",
+    "typesystems",
+    "scripts",
+    "qmlls",
+    "qmlformat",
+    "qmllint",
+    "lupdate",
+    "lrelease",
+    "balsam",
+    "balsamui",
+    "qsb",
+    "svgtoqml",
+)
+
+_PYSIDE6_REMOVE_MODULE_PREFIXES: tuple[str, ...] = (
+    "QtWebEngine",
+    "Qt3D",
+    "QtQuick",
+    "QtQml",
+    "QtPdf",
+    "QtDesigner",
+    "QtCharts",
+    "QtDataVisualization",
+    "QtGraphs",
+    "QtLocation",
+    "QtMultimedia",
+    "QtSensors",
+    "QtTextToSpeech",
+    "QtBluetooth",
+    "QtNfc",
+    "QtPositioning",
+    "QtRemoteObjects",
+    "QtScxml",
+    "QtSerialBus",
+    "QtSerialPort",
+    "QtSpatialAudio",
+    "QtStateMachine",
+    "QtVirtualKeyboard",
+    "QtWebChannel",
+    "QtWebSockets",
+    "QtWebView",
+    "QtHttpServer",
+    "QtSql",
+    "QtHelp",
+    "QtShaderTools",
+    "QtTest",
+    "QtUiTools",
+    "QtCanvasPainter",
+    "QtLabsStyleKit",
+    "QtNetworkAuth",
+)
+
+_PYSIDE6_REMOVE_QT_PLUGINS: tuple[str, ...] = (
+    "sqldrivers",
+    "webview",
+    "qmltooling",
+    "designer",
+    "canbus",
+    "geoservices",
+    "multimedia",
+    "position",
+    "renderers",
+    "renderplugins",
+    "sceneparsers",
+    "scxmldatamodel",
+    "sensors",
+    "texttospeech",
+    "assetimporters",
+    "geometryloaders",
+    "3dinputdevices",
+    "virtualkeyboard",
+)
+
+
+def read_project_version(repo_root: Path = REPO_ROOT) -> str:
+    """Read package version from `pyproject.toml`, defaulting to `0.2.0`."""
+    pyproject_path = repo_root / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return "0.2.0"
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    project = data.get("project")
+    if isinstance(project, dict) and isinstance(project.get("version"), str):
+        return project["version"].strip().lstrip("vV")
+    return "0.2.0"
+
+
+def compute_uv_lock_sha256(repo_root: Path = REPO_ROOT) -> str | None:
+    """Return SHA-256 of third-party lock state in `uv.lock` (ignoring jammate's own version)."""
+    lock_path = repo_root / "uv.lock"
+    if not lock_path.is_file():
+        return None
+    text = lock_path.read_text(encoding="utf-8")
+    normalized = re.sub(
+        r'(name = "jammate"\r?\nversion = )"[^"]+"',
+        r'\1"0.0.0"',
+        text,
+        count=1,
+    )
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def compile_macos_launcher(output_path: Path) -> Path:
+    """Compile the native `arm64` Mach-O launcher binary to `output_path`."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="jammate_launcher_") as tmp_dir:
+        src_path = Path(tmp_dir) / "jammate_launcher.cpp"
+        src_path.write_text(MACOS_LAUNCHER_CPP_SOURCE, encoding="utf-8")
+        subprocess.run(
+            [
+                "clang++",
+                "-std=c++20",
+                "-O2",
+                "-arch",
+                "arm64",
+                str(src_path),
+                "-o",
+                str(output_path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    mode = output_path.stat().st_mode
+    output_path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return output_path
+
+
+def _remove_path(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    else:
+        shutil.rmtree(path)
+
+
+def prune_pyside6_bloat(pyside6_dir: Path) -> None:
+    """Remove unused QtWebEngine/Quick/3D/Designer/SQL bloat from bundled `PySide6`."""
+    if not pyside6_dir.is_dir():
+        return
+
+    for name in _PYSIDE6_REMOVE_EXACT:
+        _remove_path(pyside6_dir / name)
+
+    for entry in list(pyside6_dir.iterdir()):
+        ename = entry.name
+        if ename.endswith(".pyi") or ename.startswith("libpyside6qml"):
+            _remove_path(entry)
+            continue
+        if any(ename.startswith(prefix) for prefix in _PYSIDE6_REMOVE_MODULE_PREFIXES):
+            _remove_path(entry)
+
+    qt_lib_dir = pyside6_dir / "Qt" / "lib"
+    if qt_lib_dir.is_dir():
+        for entry in list(qt_lib_dir.iterdir()):
+            ename = entry.name
+            if any(ename.startswith(prefix) for prefix in _PYSIDE6_REMOVE_MODULE_PREFIXES) or (
+                ename.startswith(("libav", "libsw"))
+            ):
+                _remove_path(entry)
+
+    qt_plugins_dir = pyside6_dir / "Qt" / "plugins"
+    if qt_plugins_dir.is_dir():
+        for plugin_group in _PYSIDE6_REMOVE_QT_PLUGINS:
+            _remove_path(qt_plugins_dir / plugin_group)
+
+    qt_qml_dir = pyside6_dir / "Qt" / "qml"
+    _remove_path(qt_qml_dir)
+    qt_translations_dir = pyside6_dir / "Qt" / "translations"
+    _remove_path(qt_translations_dir)
+
+
+def _ignore_site_package_entry(entry_name: str) -> bool:
+    return any(fnmatch.fnmatch(entry_name, pattern) for pattern in _DEV_PACKAGE_PATTERNS)
+
+
+def bundle_python_runtime(
+    resources_dir: Path,
+    *,
+    python_base_dir: Path | None = None,
+    site_packages_dir: Path | None = None,
+) -> Path:
+    """Copy relocatable Python 3.12 runtime and pruned site-packages into `Resources/python`."""
+    base_prefix = (python_base_dir or Path(sys.base_prefix)).resolve()
+    sp_src = (site_packages_dir or Path(sysconfig.get_paths()["purelib"])).resolve()
+    python_dst = resources_dir / "python"
+    if python_dst.exists():
+        shutil.rmtree(python_dst)
+    python_dst.mkdir(parents=True, exist_ok=True)
+
+    def _stdlib_ignore(_directory: str, names: list[str]) -> set[str]:
+        ignored: set[str] = set()
+        for name in names:
+            if name in _STDLIB_PRUNE_NAMES or name.endswith((".pyc", ".pyo", ".a")):
+                ignored.add(name)
+        return ignored
+
+    for sub in ("bin", "lib"):
+        src_sub = base_prefix / sub
+        if src_sub.is_dir():
+            shutil.copytree(src_sub, python_dst / sub, symlinks=True, ignore=_stdlib_ignore)
+
+    libpython_dst = python_dst / "lib" / "libpython3.12.dylib"
+    install_name_tool = shutil.which("install_name_tool")
+    if install_name_tool is not None and libpython_dst.is_file() and not libpython_dst.is_symlink():
+        with libpython_dst.open("rb") as fh:
+            magic = fh.read(4)
+        if magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+            libpython_dst.chmod(libpython_dst.stat().st_mode | stat.S_IWUSR)
+            subprocess.run(
+                [install_name_tool, "-id", "@rpath/libpython3.12.dylib", str(libpython_dst)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+    sp_dst = python_dst / "lib" / "python3.12" / "site-packages"
+    if sp_dst.exists():
+        shutil.rmtree(sp_dst)
+    sp_dst.mkdir(parents=True, exist_ok=True)
+
+    if sp_src.is_dir():
+        for entry in sorted(sp_src.iterdir()):
+            if _ignore_site_package_entry(entry.name):
+                continue
+            dst_entry = sp_dst / entry.name
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.copytree(
+                    entry,
+                    dst_entry,
+                    symlinks=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                )
+            else:
+                shutil.copy2(entry, dst_entry, follow_symlinks=False)
+
+    prune_pyside6_bloat(sp_dst / "PySide6")
+    return python_dst
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseArtifactsReport:
+    """Paths and SHA-256 digests generated by `--package-release`."""
+
+    version: str
+    patch_archive_path: Path
+    patch_sha256: str
+    full_archive_path: Path
+    full_sha256: str
+    manifest_path: Path
+    checksums_path: Path
+
+
+def build_release_artifacts(
+    app_path: Path,
+    output_dir: Path,
+    *,
+    repo_root: Path = REPO_ROOT,
+    version: str | None = None,
+    github_repo: str = DEFAULT_GITHUB_REPO,
+) -> ReleaseArtifactsReport:
+    """Package fast-patch and full-bundle `.tar.gz` archives + `release-manifest.json`."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    resolved_version = (version or read_project_version(repo_root)).strip().lstrip("vV")
+    tag_name = f"v{resolved_version}"
+    uv_lock_sha = compute_uv_lock_sha256(repo_root)
+
+    patch_path = output_dir / PATCH_ARCHIVE_NAME
+    full_path = output_dir / FULL_ARCHIVE_NAME
+
+    def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        name = Path(tarinfo.name)
+        if "__pycache__" in name.parts or name.suffix in (".pyc", ".pyo"):
+            return None
+        return tarinfo
+
+    with tarfile.open(patch_path, mode="w:gz") as tf:
+        patch_rel_items = (
+            "Contents/Info.plist",
+            "Contents/Resources/jammate",
+            "Contents/Resources/assets",
+            f"Contents/Resources/{BUILD_INFO_FILENAME}",
+            "Contents/Resources/JamMate.icns",
+            "Contents/Resources/entitlements.plist",
+        )
+        for rel in patch_rel_items:
+            src_item = app_path / rel
+            if src_item.exists():
+                tf.add(src_item, arcname=rel, filter=_tar_filter)
+
+    with tarfile.open(full_path, mode="w:gz") as tf:
+        tf.add(app_path, arcname=app_path.name, filter=_tar_filter)
+
+    patch_sha = compute_file_sha256(patch_path)
+    full_sha = compute_file_sha256(full_path)
+    base_dl = f"https://github.com/{github_repo}/releases/download/{tag_name}"
+
+    manifest = ReleaseManifest(
+        version=resolved_version,
+        tag_name=tag_name,
+        uv_lock_sha256=uv_lock_sha,
+        patch_url=f"{base_dl}/{PATCH_ARCHIVE_NAME}",
+        patch_sha256=patch_sha,
+        patch_size_bytes=patch_path.stat().st_size,
+        full_url=f"{base_dl}/{FULL_ARCHIVE_NAME}",
+        full_sha256=full_sha,
+        full_size_bytes=full_path.stat().st_size,
+        html_url=f"https://github.com/{github_repo}/releases/tag/{tag_name}",
+    )
+    manifest_path = output_dir / MANIFEST_FILENAME
+    manifest_path.write_text(json.dumps(manifest.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+    checksums_path = output_dir / "SHA256SUMS.txt"
+    checksums_path.write_text(
+        f"{patch_sha}  {PATCH_ARCHIVE_NAME}\n{full_sha}  {FULL_ARCHIVE_NAME}\n",
+        encoding="utf-8",
+    )
+
+    return ReleaseArtifactsReport(
+        version=resolved_version,
+        patch_archive_path=patch_path,
+        patch_sha256=patch_sha,
+        full_archive_path=full_path,
+        full_sha256=full_sha,
+        manifest_path=manifest_path,
+        checksums_path=checksums_path,
+    )
 
 
 def _bundle_magenta_models(
@@ -450,12 +941,20 @@ def build_app_bundle(
     sign: bool = True,
     magenta_root: Path | None = None,
     copy_models: bool = False,
+    standalone: bool = False,
+    version: str | None = None,
+    github_repo: str = DEFAULT_GITHUB_REPO,
+    python_base_dir: Path | None = None,
+    site_packages_dir: Path | None = None,
 ) -> Path:
     """Assemble `JamMate.app` in `output_dir` and optionally sign it with `entitlements.plist`."""
     ensure_app_icon_assets(repo_root)
     report = validate_packaging_config(repo_root)
     if not report.ok:
         raise RuntimeError("Packaging validation failed: " + "; ".join(report.errors))
+
+    resolved_version = (version or read_project_version(repo_root)).strip().lstrip("vV")
+    uv_lock_sha = compute_uv_lock_sha256(repo_root)
 
     cpp_src = repo_root / "src" / "jammate" / "native" / "_jammate_native.cpp"
     dylib_out = repo_root / "src" / "jammate" / "native" / "_jammate_native.dylib"
@@ -476,8 +975,11 @@ def build_app_bundle(
     drums_target_dir.mkdir(parents=True, exist_ok=True)
     icon_target_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Info.plist, PkgInfo, entitlements.plist, and JamMate.icns
-    shutil.copy2(repo_root / "packaging" / "Info.plist", contents_dir / "Info.plist")
+    # 1. Info.plist (version synced), PkgInfo, entitlements.plist, and JamMate.icns
+    info_data = plistlib.loads((repo_root / "packaging" / "Info.plist").read_bytes())
+    info_data["CFBundleVersion"] = resolved_version
+    info_data["CFBundleShortVersionString"] = resolved_version
+    (contents_dir / "Info.plist").write_bytes(plistlib.dumps(info_data))
     (contents_dir / "PkgInfo").write_text("APPL????", encoding="utf-8")
     shutil.copy2(
         repo_root / "packaging" / "entitlements.plist",
@@ -499,13 +1001,33 @@ def build_app_bundle(
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
 
-    # 4. Write executable launcher in Contents/MacOS/JamMate
-    executable_path = macos_dir / EXPECTED_EXECUTABLE
-    executable_path.write_text(_launcher_script(sys.executable), encoding="utf-8")
-    mode = executable_path.stat().st_mode
-    executable_path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    # 4. Write build-info.json before codesign so the bundle signature seals it
+    build_info = {
+        "version": resolved_version,
+        "uv_lock_sha256": uv_lock_sha,
+        "standalone": standalone,
+        "github_repo": github_repo,
+    }
+    (resources_dir / BUILD_INFO_FILENAME).write_text(
+        json.dumps(build_info, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
-    # 5. Ad-hoc codesign with microphone/audio entitlements (before adding external model symlinks)
+    # 5. Bundle standalone Python + dependencies OR write dev launcher script
+    executable_path = macos_dir / EXPECTED_EXECUTABLE
+    if standalone:
+        bundle_python_runtime(
+            resources_dir,
+            python_base_dir=python_base_dir,
+            site_packages_dir=site_packages_dir,
+        )
+        compile_macos_launcher(executable_path)
+    else:
+        executable_path.write_text(_launcher_script(sys.executable), encoding="utf-8")
+        mode = executable_path.stat().st_mode
+        executable_path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    # 6. Ad-hoc codesign with microphone/audio entitlements (before adding external model symlinks)
     if sign and shutil.which("codesign") is not None:
         entitlements_path = repo_root / "packaging" / "entitlements.plist"
         subprocess.run(
@@ -524,8 +1046,9 @@ def build_app_bundle(
             text=True,
         )
 
-    # 6. Link or copy Magenta RT2 models (mrt2_small + mrt2_base + resources) into Resources
-    _bundle_magenta_models(resources_dir, magenta_root=magenta_root, copy_files=copy_models)
+    # 7. Link or copy Magenta RT2 models (mrt2_small + mrt2_base + resources) into Resources
+    if copy_models or not standalone:
+        _bundle_magenta_models(resources_dir, magenta_root=magenta_root, copy_files=copy_models)
 
     return app_path
 
@@ -580,6 +1103,26 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="copy Magenta RT2 model directories into Contents/Resources instead of symlinking",
     )
+    parser.add_argument(
+        "--dev-launcher",
+        action="store_true",
+        help="build lightweight local wrapper pointing at current .venv instead of standalone app",
+    )
+    parser.add_argument(
+        "--version",
+        default=None,
+        help="override app version written into Info.plist and release-manifest.json",
+    )
+    parser.add_argument(
+        "--repo",
+        default=DEFAULT_GITHUB_REPO,
+        help=f"GitHub OWNER/REPO for in-app update checks (default: {DEFAULT_GITHUB_REPO})",
+    )
+    parser.add_argument(
+        "--package-release",
+        action="store_true",
+        help="also generate patch/full tar.gz archives and release-manifest.json",
+    )
     return parser
 
 
@@ -600,11 +1143,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if CPP_SOURCE_PATH.is_file() and not DYLIB_PATH.is_file():
         compile_native_extension(CPP_SOURCE_PATH, DYLIB_PATH)
 
+    standalone = not args.dev_launcher
     app_path = build_app_bundle(
         args.output_dir,
         repo_root=REPO_ROOT,
         sign=not args.no_sign,
         copy_models=args.copy_models,
+        standalone=standalone,
+        version=args.version,
+        github_repo=args.repo,
     )
     bundle_errors = verify_built_bundle(app_path)
     if bundle_errors:
@@ -612,7 +1159,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Bundle verification error: {err}", file=sys.stderr)
         return 1
 
-    print(f"Built {app_path}")
+    print(f"Built {app_path} ({'standalone' if standalone else 'dev-launcher'})")
+    if args.package_release:
+        rel_report = build_release_artifacts(
+            app_path,
+            args.output_dir,
+            repo_root=REPO_ROOT,
+            version=args.version,
+            github_repo=args.repo,
+        )
+        print(f"Packaged release {rel_report.version}:")
+        print(f"  Patch:    {rel_report.patch_archive_path}")
+        print(f"  Full:     {rel_report.full_archive_path}")
+        print(f"  Manifest: {rel_report.manifest_path}")
     return 0
 
 

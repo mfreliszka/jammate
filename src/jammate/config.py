@@ -5,6 +5,8 @@ the implementation steps that need them; keep each one small and flat.
 """
 
 import logging
+import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, Self
 
@@ -14,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 type Instrument = Literal["bass", "guitar"]
 type StyleFamily = Literal["rock", "stoner_rock", "shoegaze", "blues", "funk", "metal"]
-type ModelSize = Literal["mrt2_small", "mrt2_base"]
+type ModelSize = Literal["mrt2_base", "mrt2_small"]
 type AccompanimentBackend = Literal["hybrid", "groove", "mrt2"]
 type MeterName = Literal["4/4", "3/4", "6/8"]
 
@@ -31,8 +33,8 @@ METER_LABELS: dict[MeterName, str] = {
 }
 
 MODEL_SIZE_LABELS: dict[ModelSize, str] = {
-    "mrt2_small": "Fast (mrt2_small)",
-    "mrt2_base": "High Quality (mrt2_base)",
+    "mrt2_base": "Standard (mrt2_base)",
+    "mrt2_small": "Legacy Low-Memory (mrt2_small)",
 }
 
 ACCOMPANIMENT_BACKEND_LABELS: dict[AccompanimentBackend, str] = {
@@ -46,8 +48,51 @@ INSTRUMENT_LABELS: dict[Instrument, str] = {
     "bass": "Bass Guitar",
 }
 
-DEFAULT_KIT_DIR = Path(__file__).resolve().parents[2] / "assets" / "drums"
-DEFAULT_RECORDINGS_DIR = Path(__file__).resolve().parents[2] / "recordings"
+
+def resolve_default_kit_dir(
+    *,
+    module_file: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve the bundled drum kit directory for both repo checkouts and `.app` bundles."""
+    env_map = os.environ if env is None else env
+    res_dir = env_map.get("JAMMATE_RESOURCES_DIR")
+    if res_dir:
+        candidate = Path(res_dir) / "assets" / "drums"
+        if candidate.is_dir():
+            return candidate
+
+    mod = (module_file or Path(__file__)).resolve()
+    repo_candidate = mod.parents[2] / "assets" / "drums"
+    if repo_candidate.is_dir():
+        return repo_candidate
+    bundle_candidate = mod.parents[1] / "assets" / "drums"
+    if bundle_candidate.is_dir():
+        return bundle_candidate
+    return repo_candidate
+
+
+def resolve_default_recordings_dir(
+    *,
+    module_file: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    home_dir: Path | None = None,
+) -> Path:
+    """Resolve recordings dir (`~/Music/JamMate/Recordings` in `.app`, `recordings/` in dev)."""
+    env_map = os.environ if env is None else env
+    mod = (module_file or Path(__file__)).resolve()
+    is_app_bundle = (
+        bool(env_map.get("JAMMATE_APP_BUNDLE"))
+        or bool(env_map.get("JAMMATE_RESOURCES_DIR"))
+        or ".app/Contents/" in mod.as_posix()
+    )
+    if is_app_bundle:
+        return (home_dir or Path.home()) / "Music" / "JamMate" / "Recordings"
+    return mod.parents[2] / "recordings"
+
+
+DEFAULT_KIT_DIR = resolve_default_kit_dir()
+DEFAULT_RECORDINGS_DIR = resolve_default_recordings_dir()
 DEFAULT_PREFERENCES_PATH = (
     Path.home() / "Library" / "Application Support" / "JamMate" / "settings.json"
 )
@@ -235,11 +280,11 @@ class TempoConfig(BaseModel):
     min_bpm: float = Field(default=50.0, gt=0.0, description="Slowest tempo ever reported.")
     max_bpm: float = Field(default=200.0, gt=0.0, description="Fastest tempo ever reported.")
     preferred_bpm: float = Field(
-        default=100.0,
+        default=118.0,
         gt=0.0,
         description=(
-            "Before a lock, tempos are reported in the octave around this (71-141 BPM): onsets "
-            "fit half and double the tempo equally well, so the octave decides."
+            "Before a lock, tempos are searched in the octave around this (83-167 BPM) with "
+            "IOI-based octave resolution for slower ballads and faster rock/metal riffs."
         ),
     )
     window_seconds: float = Field(
@@ -264,7 +309,7 @@ class TempoConfig(BaseModel):
         description="Sparser onsets (median gap above this) give no estimate: no pulse to hear.",
     )
     agreement_percent: float = Field(
-        default=3.0,
+        default=3.8,
         gt=0.0,
         lt=20.0,
         description="Two tempo estimates within this many percent agree.",
@@ -290,12 +335,12 @@ class TempoConfig(BaseModel):
         ),
     )
     unlock_seconds: float = Field(
-        default=3.0,
+        default=2.2,
         gt=0.0,
         description="A locked tempo is dropped after this long of disagreeing estimates.",
     )
     adaptation: float = Field(
-        default=0.2,
+        default=0.25,
         gt=0.0,
         le=1.0,
         description="A locked tempo moves this fraction of the way to each agreeing estimate.",
@@ -793,10 +838,10 @@ class AccompanimentConfig(BaseModel):
         ),
     )
     model_size: ModelSize = Field(
-        default="mrt2_small",
+        default="mrt2_base",
         description=(
-            "Magenta RealTime 2 MLX model size: mrt2_small (low quality/fast) "
-            "or mrt2_base (high quality)."
+            "Magenta RealTime 2 MLX model size: mrt2_base (standard quality, recommended) "
+            "or mrt2_small (legacy low-memory fallback)."
         ),
     )
     style: StyleFamily = Field(
@@ -910,7 +955,7 @@ class UserPreferences(BaseModel):
     instrument: Instrument = "bass"
     style: StyleFamily = "rock"
     ai_backend: AccompanimentBackend = "hybrid"
-    model_size: ModelSize = "mrt2_small"
+    model_size: ModelSize = "mrt2_base"
     meter: MeterName = "4/4"
     drums_gain: float = Field(default=0.8, ge=0.0, le=4.0)
     ai_gain: float = Field(default=0.7, ge=0.0, le=4.0)

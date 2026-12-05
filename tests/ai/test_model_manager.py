@@ -116,8 +116,8 @@ def test_cli_check_models_flag_returns_exit_code_for_missing_and_valid_assets(
     out_missing = capsys.readouterr().out
     assert "MISSING" in out_missing
 
-    # Valid -> exit code 0
-    populate_placeholder_model_assets(v2_dir, model_size="mrt2_small")
+    # Valid -> exit code 0 (standard default model is mrt2_base)
+    populate_placeholder_model_assets(v2_dir, model_size="mrt2_base")
     assert cli_main(["--check-models"]) == 0
     out_ready = capsys.readouterr().out
     assert "READY" in out_ready

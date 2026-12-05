@@ -60,7 +60,7 @@ def test_all_six_style_presets_are_defined_and_valid() -> None:
         assert "no drums" in preset.guitar_prompt.lower()
         assert -1.0 <= preset.musiccoca_cfg_range[0] <= preset.musiccoca_cfg_range[1] <= 7.0
         assert -1.0 <= preset.notes_cfg_range[1] <= preset.notes_cfg_range[0] <= 7.0
-        assert preset.drums_cfg == pytest.approx(5.0)
+        assert preset.drums_cfg == pytest.approx(6.0)
         assert 0.5 <= preset.temperature_range[0] <= preset.temperature_range[1] <= 2.0
         assert 1 <= preset.top_k_range[0] <= preset.top_k_range[1]
 

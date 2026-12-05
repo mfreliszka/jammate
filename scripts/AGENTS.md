@@ -11,7 +11,9 @@ package (`src/jammate/`) never imports from `scripts/`.
 | `render_jam.py` | Offline end-to-end jam renderer: streams an input WAV through analysis, BeatClock, drummer, and optional accompaniment into a mixed WAV |
 | `benchmark_system.py` | Reproducible Apple Silicon benchmark suite (`128`-frame callback latency, C++20 vs NumPy DSP speedup, `AnalysisWorker` hop time, and accompaniment RTF) |
 | `generate_showcase_assets.py` | Headless generator for `docs/assets/` UI screenshots (`jammate-ui.png`, `jammate-modes-showcase.png`, `jammate-cli-telemetry.png`), `accompaniment-comparison.svg`, `jammate-live-session.gif`, and `jammate-demo.mp4` |
-| `build_macos_app.py` | Validate packaging assets (`--check`), generate `JamMate.icns`, and assemble + ad-hoc sign `dist/JamMate.app` |
+| `build_macos_app.py` | Validate packaging assets (`--check`), generate `JamMate.icns`, assemble & sign standalone `dist/JamMate.app`, and build `--package-release` update archives |
+| `build_macos_installer.py` | Assemble `dist/JamMate-Full-Installer.pkg` for USB pendrive sharing (installs `/Applications/JamMate.app` and seeds `mrt2_base` into `~/Documents/Magenta/magenta-rt-v2`) |
+| `bump_version.py` | Synchronize package version across `pyproject.toml`, `src/jammate/__init__.py`, and `packaging/Info.plist` prior to tagging a GitHub Release |
 
 ## Invariants
 

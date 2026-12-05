@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import plistlib
 import sys
+import tarfile
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+
+from jammate.updater import (
+    BUILD_INFO_FILENAME,
+    FULL_ARCHIVE_NAME,
+    MANIFEST_FILENAME,
+    PATCH_ARCHIVE_NAME,
+    compute_file_sha256,
+)
 
 
 def _load_build_script() -> ModuleType:
@@ -78,7 +88,7 @@ def test_build_macos_app_check_and_bundle_assembly(
     assert "com.jammate.app" in check_output
 
     dist_dir = tmp_path / "dist"
-    assert mod.main(["--output-dir", str(dist_dir), "--no-sign"]) == 0
+    assert mod.main(["--output-dir", str(dist_dir), "--dev-launcher", "--no-sign"]) == 0
     app_path = dist_dir / "JamMate.app"
     assert app_path.is_dir()
     assert mod.verify_built_bundle(app_path) == ()
@@ -91,3 +101,112 @@ def test_build_macos_app_check_and_bundle_assembly(
     assert (app_path / "Contents" / "Resources" / "JamMate.icns").is_file()
     assert (app_path / "Contents" / "Resources" / "assets" / "drums" / "kick.wav").is_file()
     assert (app_path / "Contents" / "Resources" / "jammate" / "main.py").is_file()
+    assert (app_path / "Contents" / "Resources" / BUILD_INFO_FILENAME).is_file()
+
+
+def test_standalone_bundle_prunes_pyside6_compiles_macho_and_packages_release(
+    tmp_path: Path,
+) -> None:
+    mod = _load_build_script()
+
+    fake_py = tmp_path / "fake_py"
+    (fake_py / "bin").mkdir(parents=True)
+    (fake_py / "lib" / "python3.12" / "test").mkdir(parents=True)
+    (fake_py / "bin" / "python3.12").write_bytes(b"#!/bin/sh\n")
+    (fake_py / "lib" / "libpython3.12.dylib").write_bytes(b"")
+    (fake_py / "lib" / "python3.12" / "os.py").write_text("# os\n", encoding="utf-8")
+    (fake_py / "lib" / "python3.12" / "test" / "big.py").write_text("# pruned\n", encoding="utf-8")
+
+    fake_sp = tmp_path / "fake_sp"
+    pyside = fake_sp / "PySide6"
+    (pyside / "Qt" / "lib" / "QtCore.framework" / "Versions" / "A").mkdir(parents=True)
+    (pyside / "Qt" / "lib" / "QtCore.framework" / "Versions" / "A" / "QtCore").write_bytes(b"core")
+    (pyside / "Qt" / "lib" / "QtCore.framework" / "Versions" / "Current").symlink_to("A")
+    (pyside / "Qt" / "lib" / "QtWebEngineCore.framework").mkdir(parents=True)
+    (pyside / "Qt" / "plugins" / "platforms").mkdir(parents=True)
+    (pyside / "Qt" / "plugins" / "platforms" / "libqcocoa.dylib").write_bytes(b"cocoa")
+    (pyside / "Qt" / "plugins" / "sqldrivers").mkdir(parents=True)
+    (pyside / "Assistant.app" / "Contents").mkdir(parents=True)
+    (pyside / "QtWidgets.abi3.so").write_bytes(b"widgets")
+    (pyside / "QtWidgets.pyi").write_text("# stub\n", encoding="utf-8")
+    (pyside / "QtWebEngineCore.abi3.so").write_bytes(b"webengine")
+    (fake_sp / "pytest").mkdir()
+    (fake_sp / "numpy").mkdir()
+    (fake_sp / "numpy" / "__init__.py").write_text("", encoding="utf-8")
+
+    dist_dir = tmp_path / "dist"
+    app_path = mod.build_app_bundle(
+        dist_dir,
+        sign=False,
+        standalone=True,
+        version="0.9.1",
+        github_repo="mfreliszka/jammate",
+        python_base_dir=fake_py,
+        site_packages_dir=fake_sp,
+    )
+    assert mod.verify_built_bundle(app_path) == ()
+
+    exe_bytes = (app_path / "Contents" / "MacOS" / "JamMate").read_bytes()
+    assert exe_bytes[:4] == b"\xcf\xfa\xed\xfe"  # 64-bit Mach-O little-endian magic
+
+    sp_out = app_path / "Contents" / "Resources" / "python" / "lib" / "python3.12" / "site-packages"
+    assert (sp_out / "numpy" / "__init__.py").is_file()
+    assert not (sp_out / "pytest").exists()
+    assert (sp_out / "PySide6" / "QtWidgets.abi3.so").is_file()
+    assert not (sp_out / "PySide6" / "QtWidgets.pyi").exists()
+    assert not (sp_out / "PySide6" / "Assistant.app").exists()
+    assert not (sp_out / "PySide6" / "Qt" / "lib" / "QtWebEngineCore.framework").exists()
+    assert not (sp_out / "PySide6" / "Qt" / "plugins" / "sqldrivers").exists()
+    assert (sp_out / "PySide6" / "Qt" / "plugins" / "platforms" / "libqcocoa.dylib").is_file()
+    assert (
+        sp_out / "PySide6" / "Qt" / "lib" / "QtCore.framework" / "Versions" / "Current"
+    ).is_symlink()
+
+    build_info = json.loads(
+        (app_path / "Contents" / "Resources" / BUILD_INFO_FILENAME).read_text(encoding="utf-8")
+    )
+    assert build_info["version"] == "0.9.1"
+    assert build_info["standalone"] is True
+    assert build_info["uv_lock_sha256"]
+
+    rel = mod.build_release_artifacts(app_path, dist_dir, version="0.9.1")
+    assert rel.patch_archive_path.name == PATCH_ARCHIVE_NAME
+    assert rel.full_archive_path.name == FULL_ARCHIVE_NAME
+    assert rel.manifest_path.name == MANIFEST_FILENAME
+    assert rel.patch_sha256 == compute_file_sha256(rel.patch_archive_path)
+    assert rel.full_sha256 == compute_file_sha256(rel.full_archive_path)
+    assert rel.patch_archive_path.stat().st_size < rel.full_archive_path.stat().st_size
+
+    with tarfile.open(rel.patch_archive_path, "r:gz") as tf:
+        names = tf.getnames()
+    assert "Contents/Info.plist" in names
+    assert "Contents/Resources/jammate/main.py" in names
+    assert not any("PySide6" in n for n in names)
+
+
+def test_compute_uv_lock_sha256_ignores_jammate_version_only(tmp_path: Path) -> None:
+    mod = _load_build_script()
+    lock_v1 = tmp_path / "r1"
+    lock_v2 = tmp_path / "r2"
+    lock_dep = tmp_path / "r3"
+    for d in (lock_v1, lock_v2, lock_dep):
+        d.mkdir()
+
+    (lock_v1 / "uv.lock").write_text(
+        '[[package]]\nname = "jammate"\nversion = "0.1.0"\n'
+        '[[package]]\nname = "mlx"\nversion = "0.31.2"\n',
+        encoding="utf-8",
+    )
+    (lock_v2 / "uv.lock").write_text(
+        '[[package]]\nname = "jammate"\nversion = "0.1.1"\n'
+        '[[package]]\nname = "mlx"\nversion = "0.31.2"\n',
+        encoding="utf-8",
+    )
+    (lock_dep / "uv.lock").write_text(
+        '[[package]]\nname = "jammate"\nversion = "0.1.1"\n'
+        '[[package]]\nname = "mlx"\nversion = "0.32.0"\n',
+        encoding="utf-8",
+    )
+
+    assert mod.compute_uv_lock_sha256(lock_v1) == mod.compute_uv_lock_sha256(lock_v2)
+    assert mod.compute_uv_lock_sha256(lock_v1) != mod.compute_uv_lock_sha256(lock_dep)

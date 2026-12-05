@@ -148,8 +148,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--model-size",
         choices=list(MODEL_SIZE_LABELS),
         help=(
-            "AI accompaniment model quality: mrt2_small (fast) or mrt2_base "
-            f"(high quality) (default: {AccompanimentConfig().model_size})"
+            "AI accompaniment model quality: mrt2_base (standard) or mrt2_small "
+            f"(legacy low-memory) (default: {AccompanimentConfig().model_size})"
         ),
     )
     parser.add_argument(

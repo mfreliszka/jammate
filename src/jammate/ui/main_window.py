@@ -34,7 +34,7 @@ from jammate.ai.mrt import (
     format_missing_model_guidance,
     shutdown_mlx_runtime,
 )
-from jammate.analysis.notes import midi_to_name
+from jammate.analysis.notes import format_note_or_chord
 from jammate.audio.devices import DeviceInventory, query_inventory, refresh_inventory
 from jammate.config import (
     ACCOMPANIMENT_BACKEND_LABELS,
@@ -65,6 +65,7 @@ from jammate.music.state import MusicalState
 from jammate.music.styles import STYLE_PRESETS
 from jammate.session import JamSession
 from jammate.ui.debug_panel import DebugDiagnostics, DebugPanel
+from jammate.updater import AppUpdateController, UpdateStateSnapshot, UpdateStatus
 
 logger = logging.getLogger(__name__)
 
@@ -87,12 +88,6 @@ def resolve_app_icon_path() -> Path | None:
             return candidate
     return None
 
-
-_CHORD_SUFFIX: dict[str, str] = {
-    "power": " (5)",
-    "major": " (maj)",
-    "minor": " (min)",
-}
 
 type SessionFactory = Callable[[JamMateConfig], JamSession]
 type InventoryProvider = Callable[[], DeviceInventory]
@@ -153,6 +148,8 @@ class MainWindow(QMainWindow):
         shutdown_mlx_on_close: bool = True,
         preferences_path: Path | None = None,
         folder_opener: Callable[[Path], None] | None = None,
+        update_controller: AppUpdateController | None = None,
+        auto_check_updates: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -184,6 +181,8 @@ class MainWindow(QMainWindow):
         self._warmup_failed = False
         self._warmup_notice: str | None = None
         self._warmup_thread: threading.Thread | None = None
+        self._update_controller = update_controller or AppUpdateController()
+        self._restarting_for_update = False
         self._tap_tracker = TapTempoTracker(
             min_bpm=self._base_config.analysis.tempo.min_bpm,
             max_bpm=self._base_config.analysis.tempo.max_bpm,
@@ -208,17 +207,24 @@ class MainWindow(QMainWindow):
         root_layout.setSpacing(12)
         self.main_hbox.addWidget(self.controls_panel, stretch=1)
 
-        # Title + plain-language status header
+        # Title + version + update button + plain-language status header
         header_layout = QHBoxLayout()
         title_label = QLabel("JamMate")
         title_font = QFont()
         title_font.setPointSize(18)
         title_font.setBold(True)
         title_label.setFont(title_font)
+        self.version_label = QLabel(f"v{self._update_controller.snapshot.current_version}")
+        self.version_label.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.update_button = QPushButton("Check Update")
+        self.update_button.setToolTip("Check GitHub Releases for a newer version of JamMate")
+        self.update_button.clicked.connect(self._on_update_button_clicked)
         self.status_label = QLabel("Ready")
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         header_layout.addWidget(title_label)
+        header_layout.addWidget(self.version_label)
         header_layout.addStretch(1)
+        header_layout.addWidget(self.update_button)
         header_layout.addWidget(self.status_label)
         root_layout.addLayout(header_layout)
 
@@ -619,6 +625,8 @@ class MainWindow(QMainWindow):
 
         if preload_ai and self._warmup_fn is not None and self.selected_ai_backend != "groove":
             self._start_background_warmup()
+        if auto_check_updates:
+            self._update_controller.start_check()
         self.poll_state()
 
     @property
@@ -664,7 +672,7 @@ class MainWindow(QMainWindow):
     @property
     def selected_model_size(self) -> ModelSize:
         data = self.model_size_combo.currentData()
-        return data if data in MODEL_SIZE_LABELS else "mrt2_small"
+        return data if data in MODEL_SIZE_LABELS else "mrt2_base"
 
     @property
     def selected_style(self) -> StyleFamily:
@@ -856,10 +864,7 @@ class MainWindow(QMainWindow):
         if state.current_note is None:
             self.note_label.setText("--")
         else:
-            note_str = midi_to_name(state.current_note)
-            if state.chord_type is not None:
-                note_str += _CHORD_SUFFIX.get(state.chord_type, "")
-            self.note_label.setText(note_str)
+            self.note_label.setText(format_note_or_chord(state.current_note, state.chord_type))
         if state.bpm is not None:
             self.bpm_label.setText(f"{state.bpm:.0f} BPM")
         elif self.selected_manual_bpm is not None:
@@ -887,6 +892,7 @@ class MainWindow(QMainWindow):
         )
         self.ai_notice_label.setText(active_notice or "")
         self.ai_notice_label.setVisible(bool(active_notice))
+        self._sync_update_controls()
         self.debug_panel.update_diagnostics(DebugDiagnostics.from_session(self._session))
 
     def closeEvent(self, event: QCloseEvent) -> None:
@@ -897,6 +903,7 @@ class MainWindow(QMainWindow):
         if self._warmup_thread is not None and self._warmup_thread.is_alive():
             self._warmup_thread.join(timeout=5.0)
         self._warmup_thread = None
+        self._update_controller.join(timeout_seconds=3.0)
         if self._shutdown_mlx_on_close:
             shutdown_mlx_runtime()
         super().closeEvent(event)
@@ -1399,6 +1406,126 @@ class MainWindow(QMainWindow):
         if self._session is not None:
             self._session.set_record_stems(checked)
 
+    def _sync_update_controls(self) -> None:
+        snap: UpdateStateSnapshot = self._update_controller.snapshot
+        jamming = self.is_jamming
+        busy = snap.status in (
+            UpdateStatus.CHECKING,
+            UpdateStatus.DOWNLOADING,
+            UpdateStatus.APPLYING,
+        )
+        self.update_button.setEnabled(not jamming and not busy)
+
+        if snap.status == UpdateStatus.CHECKING:
+            self.update_button.setText("Checking...")
+            self.update_button.setStyleSheet("")
+            self.update_button.setToolTip("Checking GitHub Releases for updates...")
+        elif snap.status == UpdateStatus.UP_TO_DATE:
+            self.update_button.setText("Up to date")
+            self.update_button.setStyleSheet("")
+            self.update_button.setToolTip(
+                f"JamMate v{snap.current_version} is up to date. Click to check again."
+            )
+        elif snap.status == UpdateStatus.AVAILABLE and snap.available_release is not None:
+            rel = snap.available_release
+            mode_label = (
+                f"fast patch (~{max(1, rel.patch_size_bytes // (1024 * 1024))} MB)"
+                if snap.use_fast_patch
+                else "full app bundle"
+            )
+            self.update_button.setText(f"Update (v{rel.version})")
+            self.update_button.setStyleSheet(
+                "QPushButton { background-color: rgba(5, 150, 105, 210); "
+                "border: 1px solid #34d399; border-radius: 6px; color: #ecfdf5; "
+                "font-weight: 600; padding: 3px 10px; } "
+                "QPushButton:hover { background-color: rgba(16, 185, 129, 230); } "
+                "QPushButton:disabled { background-color: rgba(30, 41, 59, 120); "
+                "border: 1px solid #334155; color: #64748b; }"
+            )
+            notes_line = f"\n\n{rel.notes[:240]}" if rel.notes else ""
+            if jamming:
+                self.update_button.setToolTip("Stop Jam before installing the update.")
+            elif snap.can_self_update:
+                self.update_button.setToolTip(
+                    f"Click to install JamMate v{rel.version} ({mode_label}) "
+                    f"and restart automatically.{notes_line}"
+                )
+            else:
+                self.update_button.setToolTip(
+                    f"JamMate v{rel.version} is available (running from source checkout; "
+                    f"click to open release page).{notes_line}"
+                )
+        elif snap.status == UpdateStatus.DOWNLOADING:
+            if snap.total_bytes > 0:
+                pct = min(100, round(100.0 * snap.downloaded_bytes / snap.total_bytes))
+                self.update_button.setText(f"Updating {pct}%")
+                if not self._warming_up:
+                    self.warmup_progress.setRange(0, 100)
+                    self.warmup_progress.setValue(pct)
+                    self.warmup_progress.setVisible(True)
+            else:
+                self.update_button.setText("Downloading...")
+                if not self._warming_up:
+                    self.warmup_progress.setRange(0, 0)
+                    self.warmup_progress.setVisible(True)
+            self.update_button.setStyleSheet("")
+        elif snap.status == UpdateStatus.APPLYING:
+            self.update_button.setText("Installing...")
+            self.update_button.setStyleSheet("")
+            if not self._warming_up:
+                self.warmup_progress.setRange(0, 0)
+                self.warmup_progress.setVisible(True)
+        elif snap.status == UpdateStatus.READY_TO_RESTART:
+            self.update_button.setText("Restarting...")
+            self._complete_update_and_restart()
+        elif snap.status == UpdateStatus.FAILED:
+            self.update_button.setText("Retry Update")
+            self.update_button.setStyleSheet(
+                "QPushButton { border: 1px solid #f59e0b; border-radius: 6px; "
+                "color: #fde68a; padding: 3px 10px; }"
+            )
+            self.update_button.setToolTip(
+                f"Update failed: {snap.error_message or 'unknown error'}. Click to retry."
+            )
+            if not self._warming_up:
+                self.warmup_progress.setRange(0, 0)
+                self.warmup_progress.setVisible(False)
+        else:
+            self.update_button.setText("Check Update")
+            self.update_button.setStyleSheet("")
+            self.update_button.setToolTip(
+                "Stop Jam before checking for updates."
+                if jamming
+                else "Check GitHub Releases for a newer version of JamMate"
+            )
+            if not self._warming_up:
+                self.warmup_progress.setRange(0, 0)
+                self.warmup_progress.setVisible(False)
+
+    def _on_update_button_clicked(self) -> None:
+        if self.is_jamming:
+            return
+        snap = self._update_controller.snapshot
+        if snap.status == UpdateStatus.AVAILABLE:
+            if snap.can_self_update:
+                self._update_controller.start_install()
+                self.poll_state()
+                return
+            if snap.available_release is not None and snap.available_release.html_url:
+                QDesktopServices.openUrl(QUrl(snap.available_release.html_url))
+            return
+        self._update_controller.start_check()
+        self.poll_state()
+
+    def _complete_update_and_restart(self) -> None:
+        if self._restarting_for_update:
+            return
+        self._restarting_for_update = True
+        self.stop_jam()
+        self._save_preferences_if_enabled()
+        if self._update_controller.trigger_relaunch():
+            self.close()
+
     def _on_debug_toggled(self, checked: bool) -> None:
         self.debug_panel.setVisible(checked)
         self.adjustSize()
@@ -1430,6 +1557,7 @@ def run_gui(
         warmup_fn=warmup_fn,
         preload_ai=preload_ai,
         preferences_path=preferences_path,
+        auto_check_updates=True,
     )
     window.show()
     if owns_app:

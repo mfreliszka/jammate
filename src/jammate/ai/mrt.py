@@ -1,16 +1,19 @@
 """Magenta RealTime 2 (MLX) neural adapter, Hybrid engine, and factory.
 
-Maintains strict architectural honesty (`GEMINI.md` Section 5):
+Maintains strict architectural honesty (`GEMINI.md` Section 5) with `mrt2_base` as standard:
 - `Mrt2Accompaniment` (`backend="mrt2"`): runs genuine in-process `MagentaRT2System` MLX inference
   on `Stream(gpu, 1)` (`jammate-mlx`), using `use_mapper=True` MusicCoCa audio-space style tokens,
-  beat-entrained `PIANOROLL_WITH_ONSETS` pulsing compensated for `output_ring` lead latency,
-  role-specific `AccompanimentToneFilter` isolation, and chunk-boundary cosine smoothing.
-- `HybridAccompanimentEngine` (`backend="hybrid"`): combines `SymbolicGrooveEngine` (exact
-  `BeatClock` sample-frame lock, zero underruns) with a beat-gated `Mrt2Accompaniment` neural
-  texture layer and raised-cosine Packet-Loss Concealment (PLC) when GPU inference lags.
+  strong `PIANOROLL_WITH_ONSETS` pitch locking compensated for `output_ring` lead latency,
+  role-specific `AccompanimentToneFilter` isolation, and a non-blocking neural continuity feeder
+  (`jammate-ai-feeder`) that prevents digital zero-gap chopper underruns when `mrt2_base` runs
+  above `40 ms/frame` on earlier Apple Silicon chips.
+- `HybridAccompanimentEngine` (`backend="hybrid"`): combines the exact-tuned, BeatClock-locked
+  `GrooveAccompanimentSynthesizer` foundation with a pitch-coherent `Mrt2Accompaniment` neural
+  texture layer that automatically flushes stale chords on riff changes (`E -> F -> C`) and
+  smoothly crossfades via raised-cosine Packet-Loss Concealment (PLC).
 - `create_accompaniment_engine`: instantiates the requested backend; when `"hybrid"` is selected on
   a machine without Magenta RT2 weights installed, transparently degrades to `SymbolicGrooveEngine`
-  with explicit `uv run mrt models download` instructions in `stats.notice`.
+  with explicit `uv run mrt models download mrt2_base` instructions in `stats.notice`.
 """
 
 from __future__ import annotations
@@ -29,12 +32,18 @@ from magenta_rt.config import DRUM_PIANOROLL, MUSICCOCA, PIANOROLL_WITH_ONSETS
 from scipy.signal import butter, sosfilt, sosfilt_zi
 
 from jammate.ai.base import (
+    TOKEN_OFF,
     AccompanimentEngine,
     AccompanimentStats,
     AccompanimentStatus,
     NoteTracker,
 )
-from jammate.ai.groove_synth import GrooveAccompanimentSynthesizer, SymbolicGrooveEngine
+from jammate.ai.groove_synth import (
+    CURSOR_RESYNC_THRESHOLD_FRAMES,
+    GrooveAccompanimentSynthesizer,
+    SymbolicGrooveEngine,
+    _peaking_eq_sos,
+)
 from jammate.ai.model_manager import inspect_model_assets, resolve_magenta_root
 from jammate.ai.null import NullAccompaniment
 from jammate.audio.ring_buffer import RingBuffer
@@ -51,11 +60,14 @@ MRT2_SAMPLE_RATE_HZ = 48_000
 MRT2_SAMPLES_PER_FRAME = 1_920  # 40 ms at 48 kHz
 MRT2_CHANNELS = 2
 WORKER_POLL_SECONDS = 0.008
-CROSSFADE_SAMPLES = 192  # 4.0 ms raised-cosine boundary / PLC ramp at 48 kHz
+FEEDER_POLL_SECONDS = 0.006
+CROSSFADE_SAMPLES = 384  # 8.0 ms raised-cosine boundary / PLC / bridge ramp at 48 kHz
 
-BASS_TONE_LOWPASS_HZ = 700.0
-GUITAR_TONE_HIGHPASS_HZ = 95.0
-GUITAR_TONE_LOWPASS_HZ = 4_200.0
+BASS_TONE_HIGHPASS_HZ = 38.0
+BASS_TONE_LOWPASS_HZ = 680.0
+GUITAR_TONE_HIGHPASS_HZ = 110.0
+GUITAR_TONE_LOWPASS_HZ = 4_000.0
+GUITAR_PIANOROLL_UPPER_CUTOFF_MIDI = 68  # G#4: block piano/organ upper voices in AI guitar mode
 
 
 def format_missing_model_guidance(model_size: str, detail: str | None = None) -> str:
@@ -81,14 +93,52 @@ def beat_crosses_window(
     return first_beat_idx < beat_end
 
 
+def _is_pitch_compatible(neural_pc: int | None, live_pc: int) -> bool:
+    """Return True if `neural_pc` matches `live_pc` (unison or perfect fifth)."""
+    if neural_pc is None:
+        return True
+    diff = (neural_pc - live_pc) % 12
+    return diff in (0, 7)
+
+
+def _neural_guitar_presence_ratio(samples: np.ndarray, sample_rate_hz: int) -> float:
+    """Return fraction of `100..3800 Hz` energy inside electric-guitar presence (`600..3500 Hz`)."""
+    if len(samples) < 64:
+        return 1.0
+    mono = samples.mean(axis=1).astype(np.float64)
+    energy = float(np.dot(mono, mono))
+    if energy < 1e-10:
+        return 1.0
+    spec = np.abs(np.fft.rfft(mono * np.hanning(len(mono)))) ** 2
+    freqs = np.fft.rfftfreq(len(mono), 1.0 / float(sample_rate_hz))
+    band = float(np.sum(spec[(freqs >= 100.0) & (freqs <= 3_800.0)])) + 1e-12
+    pres = float(np.sum(spec[(freqs >= 600.0) & (freqs <= 3_500.0)]))
+    return pres / band
+
+
+def _raised_cosine_fade_in(length: int) -> np.ndarray:
+    return (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, length, dtype=np.float32))))[
+        :, np.newaxis
+    ]
+
+
+def _raised_cosine_fade_out(length: int) -> np.ndarray:
+    return (0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, length, dtype=np.float32))))[
+        :, np.newaxis
+    ]
+
+
 class AccompanimentToneFilter:
     """State-preserving IIR tone filter isolating AI Bass or AI Rhythm Guitar.
 
     Runs on the AI generation worker thread (never in the realtime audio callback):
-    - When `instrument == "guitar"` (AI plays **Bass**): 4th-order Butterworth low-pass at 700 Hz
-      so only warm bass fundamental and low harmonics pass (attenuating > 1.5 kHz by >= 24 dB).
-    - When `instrument == "bass"` (AI plays **Rhythm Guitar**): 4th-order Butterworth bandpass
-      `95..4200 Hz` clearing low bass frequencies for the user's bass and rolling off cymbal fizz.
+    - When `instrument == "guitar"` (AI plays **Bass**): 2nd-order high-pass at 38 Hz + 4th-order
+      Butterworth low-pass at 680 Hz so sub-DC rumble is removed and only warm bass fundamental
+      and low harmonics pass (attenuating > 1.5 kHz by >= 24 dB).
+    - When `instrument == "bass"` (AI plays **Rhythm Guitar**): 2nd-order high-pass at 110 Hz +
+      anti-organ low-mid scoop (`420 Hz`, `-3 dB`) + guitar speaker presence peak (`1650 Hz`,
+      `+4 dB`) + 4th-order low-pass at 4000 Hz clearing low bass frequencies for the user's bass
+      and rolling off codec fizz.
     """
 
     def __init__(
@@ -109,26 +159,26 @@ class AccompanimentToneFilter:
     @staticmethod
     def _design_sos(instrument: Instrument, sample_rate_hz: int) -> np.ndarray:
         if instrument == "guitar":
-            return np.asarray(
-                butter(
-                    4,
-                    BASS_TONE_LOWPASS_HZ,
-                    btype="lowpass",
-                    fs=sample_rate_hz,
-                    output="sos",
-                ),
+            hp = np.asarray(
+                butter(2, BASS_TONE_HIGHPASS_HZ, btype="highpass", fs=sample_rate_hz, output="sos"),
                 dtype=np.float64,
             )
-        return np.asarray(
-            butter(
-                4,
-                [GUITAR_TONE_HIGHPASS_HZ, GUITAR_TONE_LOWPASS_HZ],
-                btype="bandpass",
-                fs=sample_rate_hz,
-                output="sos",
-            ),
+            lp = np.asarray(
+                butter(4, BASS_TONE_LOWPASS_HZ, btype="lowpass", fs=sample_rate_hz, output="sos"),
+                dtype=np.float64,
+            )
+            return np.vstack((hp, lp))
+        hp = np.asarray(
+            butter(2, GUITAR_TONE_HIGHPASS_HZ, btype="highpass", fs=sample_rate_hz, output="sos"),
             dtype=np.float64,
         )
+        anti_organ = _peaking_eq_sos(420.0, -3.0, 1.0, sample_rate_hz)
+        presence = _peaking_eq_sos(1_650.0, 4.0, 1.0, sample_rate_hz)
+        lp = np.asarray(
+            butter(4, GUITAR_TONE_LOWPASS_HZ, btype="lowpass", fs=sample_rate_hz, output="sos"),
+            dtype=np.float64,
+        )
+        return np.vstack((hp, anti_organ, presence, lp))
 
     def set_instrument(self, instrument: Instrument) -> None:
         if instrument == self._instrument:
@@ -257,7 +307,7 @@ def _load_mrt2_system_on_mlx_thread(model_size: str) -> Any:
     return MagentaRT2System(size=model_size)
 
 
-def default_mrt2_system_factory(model_size: str = "mrt2_small") -> MrtSystemProtocol:
+def default_mrt2_system_factory(model_size: str = "mrt2_base") -> MrtSystemProtocol:
     """Instantiate and warm up `model_size` on the dedicated MLX thread."""
     with _mlx_lock:
         cached = _mlx_system_cache.get(model_size)
@@ -275,11 +325,12 @@ def default_mrt2_system_factory(model_size: str = "mrt2_small") -> MrtSystemProt
 
 
 class Mrt2Accompaniment:
-    """Pure in-process Magenta RT2 (`mrt2_small` / `mrt2_base`) neural accompaniment engine.
+    """In-process Magenta RT2 (`mrt2_base` standard) neural accompaniment engine.
 
-    Uses `BeatClock` lead-compensated `PIANOROLL_WITH_ONSETS` beat pulsing to entrain the 25 Hz
-    codec decoder to JamMate's tempo and reports real-time factor (RTF) warnings if GPU inference
-    approaches the `40 ms/frame` streaming budget.
+    Uses `BeatClock` lead-compensated `PIANOROLL_WITH_ONSETS` beat pulsing with strong `notes_cfg`
+    to keep the 25 Hz codec locked to the player's actual chord/riff roots, plus a non-blocking
+    feeder thread (`jammate-ai-feeder`) that bridges GPU latency with raised-cosine crossfaded
+    neural sustain whenever inference exceeds `40 ms/frame` (zero digital-zero chopper underruns).
     """
 
     def __init__(
@@ -301,7 +352,7 @@ class Mrt2Accompaniment:
             seconds_to_frames(config.ring_capacity_seconds, sample_rate_hz),
         )
         self._lead_frames = max(
-            MRT2_SAMPLES_PER_FRAME,
+            MRT2_SAMPLES_PER_FRAME * 2,
             seconds_to_frames(config.target_lead_seconds, sample_rate_hz),
         )
         self._output_ring = RingBuffer(capacity_frames=capacity_frames, channels=MRT2_CHANNELS)
@@ -327,9 +378,19 @@ class Mrt2Accompaniment:
         self._frames_generated: int = 0
         self._stream_state: Any = None
         self._style_cache: dict[tuple[str, Instrument], list[int] | np.ndarray] = {}
+
+        # Pitch coherence & neural continuity bridge state
+        self._ring_write_lock = threading.Lock()
+        self._last_generated_root_pc: int | None = None
+        self._last_output_sample = np.zeros((1, MRT2_CHANNELS), dtype=np.float32)
+        self._recent_neural_chunk: np.ndarray | None = None
+        self._recent_neural_pc: int | None = None
+        self._bridge_decay: float = 1.0
+
         self._gen_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._feeder_thread: threading.Thread | None = None
 
         t0 = time.perf_counter()
         self._system = system_factory(config.model_size)
@@ -380,9 +441,18 @@ class Mrt2Accompaniment:
     def effective_follow_improvise(self) -> float:
         return self._effective_follow_improvise
 
+    @property
+    def last_generated_root_pc(self) -> int | None:
+        return self._last_generated_root_pc
+
     def set_gate_gain(self, gain: float) -> None:
         """Set the musical entry/silence gate gain (`0.0..1.0`)."""
+        prev = self._gate_gain
         self._gate_gain = max(0.0, min(1.0, float(gain)))
+        if self._gate_gain <= 0.0 and prev > 0.0:
+            with self._ring_write_lock:
+                self._recent_neural_chunk = None
+                self._bridge_decay = 1.0
 
     def sync_musical_context(
         self,
@@ -421,7 +491,11 @@ class Mrt2Accompaniment:
         self._stop_event.clear()
         self._status = AccompanimentStatus.RUNNING
         self._thread = threading.Thread(target=self._run, name="jammate-ai", daemon=False)
+        self._feeder_thread = threading.Thread(
+            target=self._run_feeder, name="jammate-ai-feeder", daemon=False
+        )
         self._thread.start()
+        self._feeder_thread.start()
         logger.info(
             "MRT2 worker started: model=%s, style=%s, instrument=%s, chunk=%d frames (%.0f ms), "
             "target lead=%.0f ms.",
@@ -435,9 +509,14 @@ class Mrt2Accompaniment:
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self._feeder_thread is not None:
+            self._feeder_thread.join()
+            self._feeder_thread = None
         if self._thread is not None:
             self._thread.join()
             self._thread = None
+        with self._ring_write_lock:
+            self._recent_neural_chunk = None
         self._note_tracker.all_notes_off()
         if self._status != AccompanimentStatus.FAILED:
             self._status = AccompanimentStatus.STOPPED
@@ -489,8 +568,14 @@ class Mrt2Accompaniment:
             notice=self._notice,
         )
 
-    def generate_chunk(self, frames: int | None = None) -> np.ndarray:
-        """Generate one chunk of `frames` via Magenta RT2 MLX and push to `output_ring`."""
+    def _current_target_root_pc(self) -> int | None:
+        active = self._note_tracker.active_note
+        if active is not None:
+            return int(active) % 12
+        return self._note_tracker.target_key_pc
+
+    def _generate_neural_samples(self, frames: int | None = None) -> tuple[np.ndarray, int | None]:
+        """Run one `MagentaRT2System.generate()` step and return `(filtered_stereo, root_pc)`."""
         chunk_frames = self._config.chunk_frames if frames is None else frames
         n_samples = chunk_frames * MRT2_SAMPLES_PER_FRAME
         style_key = self._style
@@ -500,13 +585,22 @@ class Mrt2Accompaniment:
         playback_end = playback_start + n_samples
         pulse_beat = beat_crosses_window(self._clock, playback_start, playback_end)
 
+        cond_root_pc = self._current_target_root_pc()
         pianoroll = self._note_tracker.consume_pianoroll(force_onset=pulse_beat)
+        if instrument == "bass" and bool(np.any(pianoroll > 0)):
+            # Block piano right-hand / organ upper-drawbar harmonics above G4 (MIDI 67)
+            pianoroll[GUITAR_PIANOROLL_UPPER_CUTOFF_MIDI:] = TOKEN_OFF
         drum_cond = [self._config.drum_token]
         effective_gain = self._gate_gain * self._ai_gain_multiplier
 
         style_cond = self._get_or_embed_style(style_key, instrument)
         preset = self._resolve_preset(style_key)
-        mapping = map_follow_improvise(preset, self._effective_follow_improvise, self._intensity)
+        mapping = map_follow_improvise(
+            preset,
+            self._effective_follow_improvise,
+            self._intensity,
+            instrument=instrument,
+        )
         conditioning: dict[str, list[int] | np.ndarray] = {
             MUSICCOCA.key: style_cond,
             PIANOROLL_WITH_ONSETS.key: pianoroll,
@@ -531,10 +625,10 @@ class Mrt2Accompaniment:
             self._ms_per_frame = 0.8 * self._ms_per_frame + 0.2 * step_ms
         self._frames_generated += chunk_frames
 
-        if self._ms_per_frame > 38.0 and self._frames_generated >= chunk_frames * 2:
+        if self._ms_per_frame > 39.0 and self._frames_generated >= chunk_frames * 2:
             self._notice = (
-                f"{self._config.model_size} running at {self._ms_per_frame:.1f} ms/frame "
-                "(> 40 ms budget); switch AI Model to mrt2_small or AI Engine to Hybrid/Groove."
+                f"{self._config.model_size} at {self._ms_per_frame:.1f} ms/frame — "
+                "neural continuity bridge active for glitch-free audio."
             )
         else:
             self._notice = None
@@ -553,11 +647,53 @@ class Mrt2Accompaniment:
                 if effective_gain <= 0.0
                 else samples * np.float32(effective_gain)
             )
+        return samples, cond_root_pc
 
-        self._output_ring.write(samples)
-        return samples
+    def _write_smoothed(self, samples: np.ndarray, root_pc: int | None) -> np.ndarray:
+        """Apply a short raised-cosine boundary smooth when needed and write to `output_ring`."""
+        out = samples
+        if len(out) > 1:
+            jump = float(np.max(np.abs(out[0:1] - self._last_output_sample)))
+            if jump > 0.06:
+                fade_len = min(CROSSFADE_SAMPLES, len(out))
+                ramp = _raised_cosine_fade_in(fade_len)
+                out = out.copy()
+                out[:fade_len] = self._last_output_sample * (1.0 - ramp) + out[:fade_len] * ramp
+            self._last_output_sample[:] = out[-1:]
+        self._last_generated_root_pc = root_pc
+        self._output_ring.write(out)
+        return out
+
+    def generate_chunk(self, frames: int | None = None) -> np.ndarray:
+        """Generate one chunk of `frames` via Magenta RT2 MLX and push to `output_ring`."""
+        samples, cond_root_pc = self._generate_neural_samples(frames=frames)
+        with self._ring_write_lock:
+            self._recent_neural_chunk = samples
+            self._recent_neural_pc = cond_root_pc
+            self._bridge_decay = 1.0
+            return self._write_smoothed(samples, cond_root_pc)
+
+    def _make_bridge_segment(self, src: np.ndarray, length: int) -> np.ndarray:
+        """Build a click-free forward-decaying neural sustain bridge (no reversed organ swells)."""
+        n = min(length, len(src))
+        if n <= 0:
+            return np.zeros((length, MRT2_CHANNELS), dtype=np.float32)
+        grain = src[-n:].copy()
+        fade_len = min(CROSSFADE_SAMPLES, n // 2)
+        if fade_len > 1:
+            ramp_in = _raised_cosine_fade_in(fade_len)
+            grain[:fade_len] = (
+                self._last_output_sample * (1.0 - ramp_in) + grain[:fade_len] * ramp_in
+            )
+        self._bridge_decay = max(0.25, self._bridge_decay * 0.86)
+        env = np.linspace(1.0, 0.78, n, dtype=np.float32)[:, np.newaxis] * np.float32(
+            self._bridge_decay
+        )
+        grain *= env
+        return np.ascontiguousarray(grain, dtype=np.float32)
 
     def _run(self) -> None:
+        """MLX producer thread: generates fresh neural chunks directly into `output_ring`."""
         try:
             while not self._stop_event.is_set():
                 if self._musical_context_synced and self._gate_gain <= 0.0:
@@ -569,7 +705,44 @@ class Mrt2Accompaniment:
         except Exception as exc:
             self._status = AccompanimentStatus.FAILED
             self._last_error = f"{type(exc).__name__}: {exc}"
+            self._stop_event.set()
             logger.error("MRT2 generation worker failed: %s", self._last_error)
+
+    def _run_feeder(self) -> None:
+        """Non-blocking neural continuity bridge preventing underruns when MLX RTF > 1.0."""
+        bridge_len = MRT2_SAMPLES_PER_FRAME * 2  # 80 ms bridge grain
+        try:
+            while not self._stop_event.is_set():
+                if (
+                    self._musical_context_synced and self._gate_gain <= 0.0
+                ) or self._status == AccompanimentStatus.FAILED:
+                    self._stop_event.wait(FEEDER_POLL_SECONDS)
+                    continue
+
+                if self._output_ring.available_frames() >= bridge_len:
+                    self._stop_event.wait(FEEDER_POLL_SECONDS)
+                    continue
+
+                with self._ring_write_lock:
+                    if (
+                        self._output_ring.available_frames() < bridge_len
+                        and self._recent_neural_chunk is not None
+                        and self._gate_gain > 0.0
+                    ):
+                        target_pc = self._current_target_root_pc()
+                        if target_pc is None or _is_pitch_compatible(
+                            self._recent_neural_pc, target_pc
+                        ):
+                            bridge = self._make_bridge_segment(
+                                self._recent_neural_chunk, bridge_len
+                            )
+                            self._write_smoothed(bridge, self._recent_neural_pc)
+                self._stop_event.wait(FEEDER_POLL_SECONDS)
+        except Exception as exc:
+            self._status = AccompanimentStatus.FAILED
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            self._stop_event.set()
+            logger.error("MRT2 feeder thread failed: %s", self._last_error)
 
     def _get_or_embed_style(
         self,
@@ -610,16 +783,17 @@ class Mrt2Accompaniment:
 
 
 class HybridAccompanimentEngine:
-    """Combines `SymbolicGrooveEngine` BeatClock lock with `Mrt2Accompaniment` neural texture.
+    """Combines exact-tuned `GrooveAccompanimentSynthesizer` with pitch-coherent `mrt2_base`.
 
     Architecture:
-    - Primary foundation (`0.82` gain): `GrooveAccompanimentSynthesizer` locked to exact
-      `BeatClockSnapshot` sample frames (`< 1 ms` render time, zero underruns).
-    - Neural harmonic/amp texture (`0.16..0.38` gain scaled by `Follow <-> Improvise` and style):
-      `Mrt2Accompaniment` running asynchronously on `jammate-ai`.
-    - Packet-Loss Concealment (PLC): if the neural ring underruns (e.g. `mrt2_base` GPU spike), a
-      `4.0 ms` raised-cosine ramp smoothly fades only the neural layer while the physical-modeling
-      groove continues without a single dropped sample or click.
+    - Primary foundation (`0.84` gain): rebuilt `GrooveAccompanimentSynthesizer` locked to exact
+      `BeatClockSnapshot` sample frames via a continuous monotonic render cursor (`< 1 ms`, zero
+      underruns, follows `E -> F -> C` and all non-diatonic riffs instantaneously).
+    - Neural harmonic/amp texture (`0.22..0.38` gain scaled by `Follow <-> Improvise` and style):
+      `Mrt2Accompaniment` (`mrt2_base`) running asynchronously, gated by a **pitch-coherence
+      check** so stale neural audio from a previous chord never bleeds over a new chord.
+    - Packet-Loss Concealment (PLC): `8.0 ms` raised-cosine ramps smoothly fade neural texture in
+      and out on chord transitions or GPU lag with zero clicks or dropped samples.
     """
 
     def __init__(
@@ -639,7 +813,7 @@ class HybridAccompanimentEngine:
         self._lead_frames = max(
             MRT2_SAMPLES_PER_FRAME * 2,
             min(
-                seconds_to_frames(0.12, sample_rate_hz),
+                seconds_to_frames(0.10, sample_rate_hz),
                 seconds_to_frames(config.target_lead_seconds, sample_rate_hz),
             ),
         )
@@ -659,6 +833,7 @@ class HybridAccompanimentEngine:
         self._gate_gain: float = 1.0
         self._ai_gain_multiplier: float = 1.0
         self._current_stream_frame: int = 0
+        self._render_cursor_frame: int | None = None
         self._neural_active_prev: bool = False
         self._last_neural_sample = np.zeros((1, 2), dtype=np.float32)
         self._status = AccompanimentStatus.READY
@@ -698,6 +873,7 @@ class HybridAccompanimentEngine:
         if self._gate_gain <= 0.0 and prev > 0.0:
             with self._lock:
                 self._synth.on_silence()
+                self._render_cursor_frame = None
 
     def sync_musical_context(
         self,
@@ -744,6 +920,7 @@ class HybridAccompanimentEngine:
         self._mrt2.stop()
         with self._lock:
             self._synth.reset_voices()
+            self._render_cursor_frame = None
         if self._status != AccompanimentStatus.FAILED:
             self._status = AccompanimentStatus.STOPPED
 
@@ -751,7 +928,6 @@ class HybridAccompanimentEngine:
         self._style = style
         with self._lock:
             self._synth.set_style(style)
-        # Update MRT2 style off the callback thread
         self._mrt2.set_style(style)
 
     def set_instrument(self, instrument: Instrument) -> None:
@@ -803,16 +979,17 @@ class HybridAccompanimentEngine:
         )
 
     def _neural_blend_weight(self) -> float:
-        base = 0.24 if self._style in ("shoegaze", "stoner_rock") else 0.16
-        return min(0.40, base + 0.16 * self._effective_follow_improvise)
+        if self._instrument == "bass":
+            base = 0.18 if self._style in ("shoegaze", "stoner_rock") else 0.15
+            return min(0.26, base + 0.10 * self._effective_follow_improvise)
+        base = 0.26 if self._style in ("shoegaze", "stoner_rock") else 0.20
+        return min(0.38, base + 0.14 * self._effective_follow_improvise)
 
     def generate_chunk(self, frames: int | None = None, *, sync_neural: bool = False) -> np.ndarray:
         chunk_frames = min(2, self._config.chunk_frames) if frames is None else frames
         n_samples = chunk_frames * MRT2_SAMPLES_PER_FRAME
         effective_gain = self._gate_gain * self._ai_gain_multiplier
 
-        # In deterministic offline rendering (`not self.is_running`), step MRT2 synchronously when
-        # gated open so offline tests & stems capture both layers deterministically.
         mrt_ring = self._mrt2.output_ring
         if (
             (sync_neural or not self.is_running)
@@ -825,12 +1002,19 @@ class HybridAccompanimentEngine:
 
         t0 = time.perf_counter()
         with self._lock:
-            playback_start = self._current_stream_frame + self._output_ring.available_frames()
+            target_start = self._current_stream_frame + self._output_ring.available_frames()
+            if (
+                self._render_cursor_frame is None
+                or abs(target_start - self._render_cursor_frame) > CURSOR_RESYNC_THRESHOLD_FRAMES
+            ):
+                self._render_cursor_frame = target_start
+            playback_start = self._render_cursor_frame
             groove_audio = self._synth.render_chunk(
                 n_samples,
                 gate_gain=effective_gain,
                 start_frame=playback_start,
             )
+            self._render_cursor_frame = playback_start + n_samples
 
             neural_buf = np.zeros((n_samples, 2), dtype=np.float32)
             has_neural = False
@@ -840,16 +1024,27 @@ class HybridAccompanimentEngine:
                 and mrt_ring.available_frames() >= n_samples
             ):
                 mrt_ring.read(neural_buf)
-                has_neural = True
+                # Pitch-coherence gate: only blend neural audio that matches the player's live
+                # chord root so stale MLX chunks never clash after a chord change (`E -> F -> C`).
+                if _is_pitch_compatible(
+                    self._mrt2.last_generated_root_pc,
+                    self._synth.live_root_pc,
+                ):
+                    has_neural = True
 
             fade_len = min(CROSSFADE_SAMPLES, n_samples)
-            w_neural = np.float32(self._neural_blend_weight())
-            w_groove = np.float32(0.84)
+            raw_w_neural = self._neural_blend_weight()
+            if has_neural and self._instrument == "bass":
+                # Anti-organ timbral guard: if neural chunk lacks electric-guitar presence
+                # (`600..3500 Hz`), duck its mix weight so organ/pad drift never leaks through.
+                pres_ratio = _neural_guitar_presence_ratio(neural_buf, self._sample_rate_hz)
+                if pres_ratio < 0.22:
+                    raw_w_neural *= 0.30
+            w_neural = np.float32(raw_w_neural)
+            w_groove = np.float32(0.88 if self._instrument == "bass" else 0.84)
             if has_neural:
                 if not self._neural_active_prev and fade_len > 1:
-                    ramp = (
-                        0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fade_len, dtype=np.float32)))
-                    )[:, np.newaxis]
+                    ramp = _raised_cosine_fade_in(fade_len)
                     neural_buf[:fade_len] *= ramp
                     g_ramp = (1.0 + (w_groove - 1.0) * ramp[:, 0])[:, np.newaxis]
                     base_groove = groove_audio.copy()
@@ -862,10 +1057,7 @@ class HybridAccompanimentEngine:
                 mixed = np.clip(base_groove + w_neural * neural_buf, -0.98, 0.98)
             else:
                 if self._neural_active_prev and fade_len > 1:
-                    # PLC: smoothly ramp groove gain `0.84 -> 1.0` and decay neural tail over 4 ms
-                    decay = (
-                        0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_len, dtype=np.float32)))
-                    )[:, np.newaxis]
+                    decay = _raised_cosine_fade_out(fade_len)
                     g_recover = (1.0 + (w_groove - 1.0) * decay[:, 0])[:, np.newaxis]
                     plc_tail = self._last_neural_sample * decay * w_neural
                     groove_audio = groove_audio.copy()
@@ -909,7 +1101,7 @@ def create_accompaniment_engine(
 ) -> AccompanimentEngine:
     """Instantiate the configured accompaniment backend (`hybrid`, `groove`, or `mrt2`).
 
-    Out-of-the-box behavior:
+    Out-of-the-box behavior (`mrt2_base` standard):
     - `enabled=False` -> `NullAccompaniment(DISABLED)`.
     - `backend="groove"` -> `SymbolicGrooveEngine` (zero neural dependencies).
     - `backend="hybrid"` -> `HybridAccompanimentEngine`; if Magenta RT2 weights are missing and

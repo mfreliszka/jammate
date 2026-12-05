@@ -1,7 +1,15 @@
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
-from jammate.config import AnalysisConfig, AudioConfig, JamMateConfig
+from jammate.config import (
+    AnalysisConfig,
+    AudioConfig,
+    JamMateConfig,
+    resolve_default_kit_dir,
+    resolve_default_recordings_dir,
+)
 
 
 def test_audio_defaults_match_expected_system_settings() -> None:
@@ -102,7 +110,8 @@ def test_analysis_sections_have_defaults() -> None:
     assert analysis.intensity.report_step == 0.05
     assert analysis.playing.hold_seconds == 1.0
     assert (analysis.tempo.min_bpm, analysis.tempo.max_bpm) == (50.0, 200.0)
-    assert analysis.tempo.preferred_bpm == 100.0
+    assert analysis.tempo.preferred_bpm == 118.0
+    assert JamMateConfig().ai.model_size == "mrt2_base"
 
 
 @pytest.mark.parametrize(
@@ -139,3 +148,46 @@ def test_musical_state_section_keeps_a_bounded_note_history() -> None:
     for count in (0, 65):
         with pytest.raises(ValidationError):
             JamMateConfig.model_validate({"state": {"recent_note_count": count}})
+
+
+def test_resolve_default_kit_and_recordings_dirs_for_repo_and_app_bundle(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_drums = repo_root / "assets" / "drums"
+    repo_drums.mkdir(parents=True)
+    repo_cfg = repo_root / "src" / "jammate" / "config.py"
+    repo_cfg.parent.mkdir(parents=True)
+    repo_cfg.write_text("", encoding="utf-8")
+
+    assert resolve_default_kit_dir(module_file=repo_cfg, env={}) == repo_drums.resolve()
+    assert (
+        resolve_default_recordings_dir(module_file=repo_cfg, env={}, home_dir=tmp_path)
+        == (repo_root / "recordings").resolve()
+    )
+
+    app_resources = tmp_path / "Applications" / "JamMate.app" / "Contents" / "Resources"
+    bundle_drums = app_resources / "assets" / "drums"
+    bundle_drums.mkdir(parents=True)
+    bundle_cfg = app_resources / "jammate" / "config.py"
+    bundle_cfg.parent.mkdir(parents=True)
+    bundle_cfg.write_text("", encoding="utf-8")
+
+    assert resolve_default_kit_dir(module_file=bundle_cfg, env={}) == bundle_drums.resolve()
+    assert (
+        resolve_default_kit_dir(
+            module_file=repo_cfg,
+            env={"JAMMATE_RESOURCES_DIR": str(app_resources)},
+        )
+        == bundle_drums
+    )
+    assert (
+        resolve_default_recordings_dir(module_file=bundle_cfg, env={}, home_dir=tmp_path)
+        == tmp_path / "Music" / "JamMate" / "Recordings"
+    )
+    assert (
+        resolve_default_recordings_dir(
+            module_file=repo_cfg,
+            env={"JAMMATE_APP_BUNDLE": str(app_resources.parent.parent)},
+            home_dir=tmp_path,
+        )
+        == tmp_path / "Music" / "JamMate" / "Recordings"
+    )

@@ -120,7 +120,7 @@ def resolve_magenta_root(magenta_home: Path | str | None = None) -> Path:
     return candidate
 
 
-def required_model_files(model_size: ModelSize = "mrt2_small") -> tuple[str, ...]:
+def required_model_files(model_size: ModelSize = "mrt2_base") -> tuple[str, ...]:
     """Return the relative file paths required under `magenta-rt-v2` for `model_size`."""
     if model_size not in MODEL_CHECKPOINT_FILES:
         raise ValueError(f"Unsupported model_size: {model_size!r}")
@@ -151,7 +151,7 @@ def _exported_model_bytes(root: Path, model_size: ModelSize) -> int:
 def inspect_model_assets(
     magenta_home: Path | str | None = None,
     *,
-    model_size: ModelSize = "mrt2_small",
+    model_size: ModelSize = "mrt2_base",
 ) -> ModelAssetReport:
     """Verify required MRT2 checkpoint/MLX export, MusicCoCa, and SpectroStream files."""
     root = resolve_magenta_root(magenta_home)
@@ -231,7 +231,7 @@ def format_model_status(report: ModelAssetReport) -> str:
 def populate_placeholder_model_assets(
     target_dir: Path,
     *,
-    model_size: ModelSize = "mrt2_small",
+    model_size: ModelSize = "mrt2_base",
 ) -> ModelAssetReport:
     """Create non-empty placeholder files for all required `model_size` assets in `target_dir`."""
     for rel_path in required_model_files(model_size):
@@ -254,7 +254,7 @@ def default_download_runner(magenta_home: Path) -> bool:
             text=True,
             env=env,
         )
-        for model_name in ("mrt2_small", "mrt2_base"):
+        for model_name in ("mrt2_base",):
             subprocess.run(
                 ["mrt", "models", "download", model_name],
                 check=True,
@@ -275,7 +275,7 @@ class ModelSetupTask:
         self,
         magenta_home: Path | str | None = None,
         *,
-        model_size: ModelSize = "mrt2_small",
+        model_size: ModelSize = "mrt2_base",
         runner: Callable[[Path], bool] = default_download_runner,
         on_complete: Callable[[ModelAssetReport], None] | None = None,
     ) -> None:

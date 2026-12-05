@@ -146,12 +146,27 @@ class NoteStabilizer:
         start = evidence[0].frame_index
         self._current_note = note
         chord_hops = [hop for hop in evidence if hop.chord_type is not None]
-        if chord_hops and (
-            evidence[-1].chord_type is not None or len(chord_hops) * 2 >= len(evidence)
-        ):
-            latest_chord = chord_hops[-1]
-            chord_notes = latest_chord.chord_notes
-            chord_type = latest_chord.chord_type
+        settled_tail = (
+            len(evidence) >= 2
+            and evidence[-1].chord_type is not None
+            and evidence[-2].chord_type == evidence[-1].chord_type
+        )
+        if len(chord_hops) * 3 >= len(evidence) * 2 or settled_tail:
+            # Require >= 2/3 chord consensus across the stabilization window (or >= 2 consecutive
+            # settled tail hops once the 85 ms FFT chord window fills) so single-hop transients
+            # never flicker chord labels; resolve split maj/min votes to "power".
+            counts: dict[str, int] = {}
+            for hop in chord_hops:
+                assert hop.chord_type is not None
+                counts[hop.chord_type] = counts.get(hop.chord_type, 0) + 1
+            best_type, best_count = max(counts.items(), key=lambda kv: kv[1])
+            if best_count * 2 >= len(chord_hops):
+                chord_type: str | None = best_type
+                matching = [hop for hop in chord_hops if hop.chord_type == best_type]
+                chord_notes = matching[-1].chord_notes
+            else:
+                chord_type = "power"
+                chord_notes = (note, min(127, note + 7))
         else:
             chord_notes = ()
             chord_type = None

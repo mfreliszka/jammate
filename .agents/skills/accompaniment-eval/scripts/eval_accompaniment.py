@@ -195,7 +195,7 @@ def evaluate_fixture(
     instrument: Instrument = "guitar",
     style: StyleFamily = "rock",
     backend: str = "groove",
-    model_size: ModelSize = "mrt2_small",
+    model_size: ModelSize = "mrt2_base",
     follow_improvise: float = 0.5,
 ) -> AccompanimentEvalMetrics:
     render_mod = _load_render_jam_module()
@@ -276,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--instrument", choices=["guitar", "bass"], default="guitar")
     parser.add_argument("--style", choices=list(STYLE_PRESETS), default="rock")
     parser.add_argument("--backend", choices=["groove", "mrt2", "hybrid"], default="groove")
-    parser.add_argument("--model-size", choices=["mrt2_small", "mrt2_base"], default="mrt2_small")
+    parser.add_argument("--model-size", choices=["mrt2_base", "mrt2_small"], default="mrt2_base")
     parser.add_argument("--follow-improvise", type=float, default=0.5)
     parser.add_argument("--json", action="store_true", help="Emit JSON scorecard.")
     args = parser.parse_args(argv)

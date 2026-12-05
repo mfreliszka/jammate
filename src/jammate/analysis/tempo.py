@@ -47,11 +47,16 @@ from jammate.music.events import OnsetEvent, SampleFrame, TempoUpdate, frames_to
 
 STEPS_PER_OCTAVE = 144  # beat candidates 0.5% apart
 EDGE_STEPS = 1  # a candidate past each end of the octave, so a peak at its edge interpolates
-GRID_LEVELS = 4  # the beat and its 8th, 16th and 32nd subdivisions
-MIN_PULSE_SECONDS = 0.07  # finer grids drown in timing jitter (16ths at 214 BPM)
+GRID_LEVELS = 3  # beat, 8th, and 16th subdivisions (uniform across 50-200 BPM, no cliff at 107 BPM)
+_LEVEL_WEIGHTS = np.array([[1.0], [0.92], [0.68]], dtype=np.float64)
+MIN_PULSE_SECONDS = (
+    0.065  # 16ths at 230 BPM; keeps all 3 levels active across full 50-200 BPM range
+)
 MAX_ONSETS_PER_SECOND = 16  # bounds the onset history (onsets are at least 80 ms apart)
 DOUBLE_TRIGGER_MAX_SECONDS = 0.115  # coalesce pick/fret-buzz double triggers in quarter/8th grooves
 SEARCH_SILENCE_RESET_SECONDS = 2.5  # clear stale unlocked onset history after a playing pause
+FAST_RIFF_IOI_THRESHOLD_SECONDS = 0.21  # >= ~4.8 attacks/s indicates fast 8th-note riff (143+ BPM)
+SLOW_BALLAD_IOI_THRESHOLD_SECONDS = 0.72  # <= ~83 attacks/min indicates slow quarter-note pulse
 
 
 @dataclass(frozen=True)
@@ -104,8 +109,53 @@ def grid_fit(
     return np.maximum(near - chance, 0.0)
 
 
+def _resolve_tempo_octave(
+    bpm: float,
+    recent: np.ndarray,
+    weights: np.ndarray,
+    diffs: np.ndarray,
+    med_ioi: float,
+    config: TempoConfig,
+) -> float:
+    """Resolve half/double tempo ambiguity using inter-onset interval pulse evidence.
+
+    Used while searching (unlocked) so fast rock/metal riffs (`145-190 BPM`) never get trapped at
+    half speed (`72-95 BPM`) and slow ballads (`60-80 BPM`) played as sparse quarter notes never
+    double-time into `120-160 BPM`.
+    """
+    double_bpm = 2.0 * bpm
+    if bpm < 100.0 and double_bpm <= config.max_bpm:
+        p75_ioi = float(np.percentile(diffs, 75))
+        # 1. Fast steady 8th-note riff (168-200 BPM): both median and 75th-percentile IOI are fast
+        #    (<= ~0.20 s, distinguishing genuine 170-200 BPM 8ths from 85-95 BPM 16th-note gallops
+        #    whose p75 IOI is ~0.34 s).
+        if p75_ioi <= FAST_RIFF_IOI_THRESHOLD_SECONDS:
+            eighth_period = np.array([30.0 / double_bpm], dtype=np.float64)
+            res = mean_resultants(recent, weights, eighth_period)
+            if float(np.abs(res[0])) >= config.min_clarity:
+                return double_bpm
+
+    # 2. Slow ballad check: sparse quarter-note attacks (<= ~83/min) that landed above 135 BPM
+    #    have their true beat at 0.5x BPM when median IOI matches 60/half_bpm directly.
+    half_bpm = 0.5 * bpm
+    if bpm > 135.0 and half_bpm >= config.min_bpm and med_ioi >= SLOW_BALLAD_IOI_THRESHOLD_SECONDS:
+        half_beat_s = 60.0 / half_bpm
+        if abs(med_ioi / half_beat_s - 1.0) <= 0.15:
+            periods = np.array([half_beat_s, 60.0 / bpm], dtype=np.float64)
+            res = mean_resultants(recent, weights, periods)
+            fits = grid_fit(recent, weights, periods, res, config.timing_tolerance_seconds)
+            if float(fits[0]) > float(fits[1]) and float(np.abs(res[0])) >= config.min_clarity:
+                return half_bpm
+
+    return bpm
+
+
 def estimate_tempo(
-    onset_seconds: np.ndarray, reference_bpm: float, config: TempoConfig
+    onset_seconds: np.ndarray,
+    reference_bpm: float,
+    config: TempoConfig,
+    *,
+    resolve_octave: bool = False,
 ) -> TempoEstimate | None:
     """The tempo of `onset_seconds` (ascending; the last one is now) in the octave around
     `reference_bpm`, or None while the recent onsets are too few or too sparse to show a pulse.
@@ -145,7 +195,7 @@ def estimate_tempo(
     alignment[usable] = np.abs(resultants)
     fit = np.zeros(periods_seconds.shape)
     fit[usable] = grid_fit(recent, weights, periods, resultants, config.timing_tolerance_seconds)
-    score = fit.sum(axis=0)
+    score = (fit * _LEVEL_WEIGHTS).sum(axis=0)
 
     # The edge candidates only serve the interpolation, so the result stays in the octave.
     best = EDGE_STEPS + int(np.argmax(score[EDGE_STEPS:-EDGE_STEPS]))
@@ -153,6 +203,14 @@ def estimate_tempo(
     beat_seconds = beats_seconds[best] * 2.0 ** (offset_steps / STEPS_PER_OCTAVE)
     bpm = min(max(60.0 / beat_seconds, config.min_bpm), config.max_bpm)
     clarity = float(alignment[:, best].max())
+    if resolve_octave:
+        resolved_bpm = _resolve_tempo_octave(bpm, recent, weights, diffs, med_ioi, config)
+        if resolved_bpm != bpm:
+            bpm = resolved_bpm
+            resolved_periods = (60.0 / bpm) / (2.0 ** np.arange(GRID_LEVELS))
+            resolved_usable = resolved_periods[resolved_periods >= MIN_PULSE_SECONDS]
+            if resolved_usable.size > 0:
+                clarity = float(np.max(np.abs(mean_resultants(recent, weights, resolved_usable))))
     effective_onsets = float(np.sum(weights) ** 2 / np.sum(weights * weights))
     return TempoEstimate(bpm=bpm, clarity=clarity, significance=effective_onsets * clarity**2)
 
@@ -297,11 +355,13 @@ class TempoTracker:
     def _search(self, onset_seconds: np.ndarray, now_seconds: float) -> None:
         config = self._config
         if self._run_estimates > 0 and self._bpm is not None:
-            estimate = estimate_tempo(onset_seconds, self._bpm, config)
+            estimate = estimate_tempo(onset_seconds, self._bpm, config, resolve_octave=True)
             if estimate is None:
                 return
             if not self._agrees(estimate, self._bpm):
-                pref_est = estimate_tempo(onset_seconds, config.preferred_bpm, config)
+                pref_est = estimate_tempo(
+                    onset_seconds, config.preferred_bpm, config, resolve_octave=True
+                )
                 if pref_est is not None and self._agrees(pref_est, self._bpm):
                     estimate = pref_est
             if self._agrees(estimate, self._bpm):
@@ -325,7 +385,9 @@ class TempoTracker:
         self._start_run(onset_seconds, now_seconds)
 
     def _start_run(self, onset_seconds: np.ndarray, now_seconds: float) -> None:
-        estimate = estimate_tempo(onset_seconds, self._config.preferred_bpm, self._config)
+        estimate = estimate_tempo(
+            onset_seconds, self._config.preferred_bpm, self._config, resolve_octave=True
+        )
         if estimate is None:
             return
         self._bpm = estimate.bpm

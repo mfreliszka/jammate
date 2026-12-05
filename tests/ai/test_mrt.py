@@ -12,9 +12,10 @@ import numpy as np
 import pytest
 from magenta_rt.config import DRUM_PIANOROLL, MUSICCOCA, PIANOROLL_WITH_ONSETS
 
-from jammate.ai.base import TOKEN_HELD, TOKEN_MASKED, TOKEN_ONSET, AccompanimentStatus
+from jammate.ai.base import TOKEN_HELD, TOKEN_MASKED, TOKEN_OFF, TOKEN_ONSET, AccompanimentStatus
 from jammate.ai.groove_synth import SymbolicGrooveEngine
 from jammate.ai.mrt import (
+    GUITAR_PIANOROLL_UPPER_CUTOFF_MIDI,
     MRT2_SAMPLES_PER_FRAME,
     AccompanimentToneFilter,
     HybridAccompanimentEngine,
@@ -165,7 +166,7 @@ def test_mrt2_accompaniment_caches_styles_and_conditions_notes_and_drums() -> No
 
     assert call0["conditioning"][DRUM_PIANOROLL.key] == [0]
     assert MUSICCOCA.key in call0["conditioning"]
-    assert call0["cfg_scales"]["drums"] == pytest.approx(5.0)
+    assert call0["cfg_scales"]["drums"] == pytest.approx(6.0)
 
     engine.set_instrument("bass")
     assert engine.instrument == "bass"
@@ -293,7 +294,7 @@ def test_missing_weights_degrade_hybrid_to_groove_and_mrt2_to_null_with_guidance
     )
     assert isinstance(session_mrt2.ai.inner, NullAccompaniment)
     assert session_mrt2.ai.status == AccompanimentStatus.UNAVAILABLE
-    assert "uv run mrt models download mrt2_small" in (session_mrt2.ai.stats().notice or "")
+    assert "uv run mrt models download mrt2_base" in (session_mrt2.ai.stats().notice or "")
     session_mrt2.start()
     assert session_mrt2.is_running
     session_mrt2.stop()
@@ -306,7 +307,7 @@ def test_missing_weights_degrade_hybrid_to_groove_and_mrt2_to_null_with_guidance
     assert isinstance(engine_hybrid, SymbolicGrooveEngine)
     assert engine_hybrid.status == AccompanimentStatus.READY
     assert engine_hybrid.stats().backend == "groove"
-    assert "uv run mrt models download mrt2_small" in (engine_hybrid.stats().notice or "")
+    assert "uv run mrt models download mrt2_base" in (engine_hybrid.stats().notice or "")
 
 
 def test_hybrid_engine_blends_groove_and_mrt2_and_conceals_neural_underrun() -> None:
@@ -395,3 +396,52 @@ def test_thread_bound_mrt_system_dispatches_on_single_thread_and_shuts_down() ->
     finally:
         shutdown_mlx_runtime()
         assert not any(t.name.startswith("jammate-mlx") for t in threading.enumerate())
+
+
+def test_mrt2_guitar_mode_blocks_upper_piano_organ_register_and_shapes_guitar_cabinet() -> None:
+    fake_sys = FakeMrtSystem()
+    cfg = AccompanimentConfig(
+        enabled=True,
+        backend="mrt2",
+        instrument="bass",
+        style="stoner_rock",
+        chunk_frames=2,
+        follow_improvise=0.4,
+    )
+    engine = Mrt2Accompaniment(
+        cfg,
+        system_factory=lambda _size: fake_sys,
+        preload_presets=False,
+    )
+    engine.note_on(28)
+    engine.generate_chunk()
+
+    call = fake_sys.generate_calls[-1]
+    roll = call["conditioning"][PIANOROLL_WITH_ONSETS.key]
+    assert roll[40] == TOKEN_ONSET
+    assert roll[47] == TOKEN_ONSET
+    assert np.all(roll[GUITAR_PIANOROLL_UPPER_CUTOFF_MIDI:] == TOKEN_OFF)
+    assert call["cfg_scales"]["musiccoca"] > call["cfg_scales"]["notes"]
+
+    # Guitar cabinet tone filter: boosts 1.65 kHz guitar presence over 420 Hz organ mud & 50 Hz sub
+    sr = 48_000
+    t = np.arange(sr // 2, dtype=np.float64) / sr
+    half = len(t) // 2
+
+    def _filtered_rms(freq_hz: float) -> float:
+        tf = AccompanimentToneFilter(instrument="bass", sample_rate_hz=sr)
+        sig = np.column_stack(
+            (np.sin(2 * np.pi * freq_hz * t), np.sin(2 * np.pi * freq_hz * t))
+        ).astype(np.float32)
+        out = tf.process(sig)
+        return float(np.sqrt(np.mean(out[half:] ** 2)))
+
+    assert _filtered_rms(1_650.0) > _filtered_rms(420.0) * 1.6
+    assert _filtered_rms(50.0) < _filtered_rms(1_650.0) * 0.25
+
+    # Forward-decaying bridge must never reverse a decaying guitar pluck into a backwards swell
+    decaying_pluck = np.linspace(1.0, 0.2, 3_840, dtype=np.float32)[:, np.newaxis] * np.ones(
+        (1, 2), dtype=np.float32
+    )
+    bridge = engine._make_bridge_segment(decaying_pluck, 3_840)
+    assert float(np.mean(np.abs(bridge[512:1_024]))) > float(np.mean(np.abs(bridge[-512:])))

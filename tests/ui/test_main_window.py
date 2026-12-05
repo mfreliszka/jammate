@@ -21,6 +21,7 @@ from jammate.music.events import PitchEvent, TempoUpdate
 from jammate.session import JamSession
 from jammate.ui.debug_panel import DebugDiagnostics, DebugPanel
 from jammate.ui.main_window import MainWindow
+from jammate.updater import AppUpdateController, InstalledBuildInfo, ReleaseManifest
 
 
 @pytest.fixture(scope="module")
@@ -117,7 +118,7 @@ def test_main_window_controls_full_jam_lifecycle_and_closes_cleanly(
         )
     )
     window.poll_state()
-    assert window.note_label.text() == "E2"
+    assert window.note_label.text() == "E"
     assert window.bpm_label.text() == "100 BPM"
     assert any(dot.text().startswith("O ") for dot in window.beat_dots)
 
@@ -448,7 +449,7 @@ def test_main_window_instrument_model_quality_and_hotplug_device_refresh(
             )
         )
         window.poll_state()
-        assert window.note_label.text() == "E2 (5)"
+        assert window.note_label.text() == "E5"
         assert window.debug_panel.instrument_label.text() == "guitar (power)"
         assert window.debug_panel.ai_model_label.text() == "mrt2_base"
 
@@ -727,16 +728,97 @@ def test_switching_model_size_triggers_background_warmup(
     try:
         if window._warmup_thread is not None:
             window._warmup_thread.join(timeout=2.0)
-        assert warmed_models == ["mrt2_small"]
+        assert warmed_models == ["mrt2_base"]
 
-        base_idx = window.model_size_combo.findData("mrt2_base")
-        assert base_idx >= 0
-        window.model_size_combo.setCurrentIndex(base_idx)
+        small_idx = window.model_size_combo.findData("mrt2_small")
+        assert small_idx >= 0
+        window.model_size_combo.setCurrentIndex(small_idx)
         if window._warmup_thread is not None:
             window._warmup_thread.join(timeout=2.0)
         window.poll_state()
-        assert warmed_models == ["mrt2_small", "mrt2_base"]
-        assert load_preferences(prefs_path).model_size == "mrt2_base"
+        assert warmed_models == ["mrt2_base", "mrt2_small"]
+        assert load_preferences(prefs_path).model_size == "mrt2_small"
         assert window.status_label.text() == "Ready"
+    finally:
+        window.close()
+
+
+def test_main_window_update_button_workflow_and_jam_lock(
+    qapp: QApplication,
+    fake_stream,
+    tmp_path: Path,
+) -> None:
+    del qapp, fake_stream
+    app_bundle = tmp_path / "Applications" / "JamMate.app"
+    (app_bundle / "Contents" / "MacOS").mkdir(parents=True)
+    staged_app = tmp_path / "staged" / "JamMate.app"
+    staged_app.mkdir(parents=True)
+    relaunched: list[tuple[Path, Path]] = []
+
+    installed = InstalledBuildInfo(
+        version="0.2.0",
+        uv_lock_sha256="lock_1",
+        standalone=True,
+        github_repo="mfreliszka/jammate",
+        app_bundle_path=app_bundle,
+    )
+    release = ReleaseManifest(
+        version="9.9.9",
+        tag_name="v9.9.9",
+        uv_lock_sha256="lock_1",
+        patch_url="https://example.test/patch.tar.gz",
+        patch_sha256="abc",
+        patch_size_bytes=2 * 1024 * 1024,
+        full_url="https://example.test/full.tar.gz",
+        full_sha256="def",
+        full_size_bytes=10 * 1024 * 1024,
+        notes="Bug fixes",
+    )
+    controller = AppUpdateController(
+        installed_info=installed,
+        fetch_fn=lambda _repo: release,
+        stage_fn=lambda _inst, _rel, on_prog, on_apply: (
+            on_prog(1024 * 1024, 2 * 1024 * 1024),
+            on_apply(),
+            staged_app,
+        )[-1],
+        relaunch_fn=lambda target, staged: relaunched.append((target, staged)),
+    )
+
+    window = MainWindow(
+        JamMateConfig(),
+        session_factory=_null_session_factory,
+        inventory_provider=_fake_inventory,
+        preload_ai=False,
+        shutdown_mlx_on_close=False,
+        update_controller=controller,
+        auto_check_updates=True,
+    )
+    window.show()
+    try:
+        controller.join(timeout_seconds=2.0)
+        window.poll_state()
+        assert window.version_label.text() == "v0.2.0"
+        assert window.update_button.text() == "Update (v9.9.9)"
+        assert window.update_button.isEnabled()
+
+        # Disabled while actively jamming
+        assert window.start_jam()
+        window.poll_state()
+        assert not window.update_button.isEnabled()
+
+        window.stop_jam()
+        window.poll_state()
+        assert window.update_button.isEnabled()
+
+        # Click Update -> installs, triggers relaunch callback, closes cleanly
+        window.update_button.click()
+        controller.join(timeout_seconds=2.0)
+        window.poll_state()
+        assert relaunched == [(app_bundle, staged_app)]
+        jammate_threads = [
+            t for t in threading.enumerate() if t.name.startswith("jammate-") and t.is_alive()
+        ]
+        assert jammate_threads == []
     finally:
         window.close()

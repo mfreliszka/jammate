@@ -283,3 +283,42 @@ def test_bass_mode_detects_low_e1_and_recovers_chord_roots_and_locks_chords() ->
     assert {name_to_midi("E2") % 12, name_to_midi("G2") % 12, name_to_midi("A2") % 12}.issubset(
         detected_pcs
     )
+
+
+@pytest.mark.parametrize(
+    ("instrument", "riff_notes"),
+    [
+        ("guitar", ["E2", "F2", "C3"]),
+        ("bass", ["E1", "F1", "C2"]),
+    ],
+)
+def test_single_note_overdriven_e_f_c_riff_never_hallucinates_chords(
+    instrument: str,
+    riff_notes: list[str],
+) -> None:
+    from jammate.analysis.notes import format_note_or_chord
+
+    cfg = AnalysisConfig(instrument=instrument)  # type: ignore[arg-type]
+    detector = PitchDetector(cfg, SAMPLE_RATE_HZ)
+    stabilizer = NoteStabilizer(cfg, SAMPLE_RATE_HZ)
+
+    parts = [silence(0.05)]
+    for note in riff_notes:
+        raw = plucked_note(
+            note,
+            0.40,
+            amplitude=0.5,
+            harmonic_amplitudes=GUITAR_HARMONIC_AMPLITUDES,
+        )
+        parts.append((np.tanh(2.5 * raw) * 0.6).astype(np.float32))
+    parts.append(silence(0.10))
+    sig = np.concatenate(parts)
+
+    events = [
+        ev
+        for hop in _feed_hops(detector, sig, cfg.hop_frames)
+        if isinstance(ev := stabilizer.update(hop), PitchEvent)
+    ]
+    labels = [format_note_or_chord(ev.midi_note, ev.chord_type) for ev in events]
+    assert labels == ["E", "F", "C"]
+    assert all(ev.chord_type is None for ev in events)

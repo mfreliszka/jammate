@@ -303,9 +303,10 @@ class GuitarChordAnalyzer:
                             best_cand_hz = cand_hz
                 f_root = best_cand_hz
 
-        # 5. Normal voiced note at f_root: check if a fifth/third is also strongly present.
+        # 5. Normal voiced note at f_root: in bass mode keep monophonic single-note output so bass
+        # overtones never hallucinate chord qualities; in guitar mode check for clear fifth/third.
         root_midi = self._clamp_midi(round(hz_to_midi_float(f_root)))
-        if self._config.instrument == "bass" and f_root < SUBHARMONIC_CEILING_HZ:
+        if self._config.instrument == "bass":
             return GuitarChordEstimate(
                 root_midi=root_midi,
                 root_hz=f_root,
@@ -436,34 +437,43 @@ class GuitarChordAnalyzer:
 
         f5 = f0 * _FIFTH_RATIO
         a_fifth = self._local_peak_near(spectrum, f5)
+        a_fifth_2 = self._local_peak_near(spectrum, 2.0 * f5)
         a_fifth_3 = self._local_peak_near(spectrum, 3.0 * f5)
         bg_ref = max(median_level, 1e-9)
 
-        # f5 = 1.4983 * f0 is >= 41.2 Hz away from 1*f0 and 2*f0 for all guitar roots >= E2,
-        # completely outside the 17.6 Hz sine mainlobe. A single note at f0 has no peak at f5.
+        # Require a clear independent fifth peak (plus its 2nd/3rd harmonic) so single-note guitar
+        # riffs with overdrive or sympathetic string resonance stay `"single"` (never false chords).
         has_fifth = force_chord or (
-            a_fifth >= 0.16 * a_root
-            and a_fifth >= 4.0 * bg_ref
-            and (a_fifth_3 >= 0.05 * a_root or a_fifth >= 0.25 * a_root)
+            a_fifth >= 0.22 * a_root
+            and a_fifth >= 5.0 * bg_ref
+            and (
+                a_fifth_2 >= 0.10 * a_root or a_fifth_3 >= 0.06 * a_root or a_fifth >= 0.34 * a_root
+            )
         )
         if not has_fifth:
             return ("single", ())
 
         fifth_midi = min(127, root_midi + 7)
+        # In bass mode never hallucinate major/minor triad qualities from overtones.
+        if self._config.instrument == "bass":
+            return ("power", (root_midi, fifth_midi))
+
         maj3_score = self._third_support(spectrum, f0, _MAJ3_RATIO)
         min3_score = self._third_support(spectrum, f0, _MIN3_RATIO)
 
+        # Require an unmistakable 3rd (>= 26% of root and >= 1.5x over the competing 3rd) so
+        # power chords and overdriven riffs never falsely flip into major/minor labels.
         if (
-            maj3_score >= 0.18 * a_root
-            and maj3_score >= 3.5 * bg_ref
-            and maj3_score > 1.10 * min3_score
+            maj3_score >= 0.26 * a_root
+            and maj3_score >= 5.0 * bg_ref
+            and maj3_score > 1.50 * min3_score
         ):
             third_midi = min(127, root_midi + 4)
             return ("major", (root_midi, third_midi, fifth_midi))
         if (
-            min3_score >= 0.18 * a_root
-            and min3_score >= 3.5 * bg_ref
-            and min3_score > 1.10 * maj3_score
+            min3_score >= 0.26 * a_root
+            and min3_score >= 5.0 * bg_ref
+            and min3_score > 1.50 * maj3_score
         ):
             third_midi = min(127, root_midi + 3)
             return ("minor", (root_midi, third_midi, fifth_midi))

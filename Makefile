@@ -13,9 +13,10 @@ FILE       ?=
 OUT        ?= out.wav
 DURATION   ?=
 PROMPT     ?= stoner rock
+VERSION    ?=
 
 .DEFAULT_GOAL := help
-.PHONY: help sync test lint format typecheck audit-rt eval check devices gui run capture analyze render app mrt-check clean
+.PHONY: help sync test lint format typecheck audit-rt eval check devices gui run capture analyze render app installer release-artifacts bump mrt-check clean
 
 help: ## Show this help
 	@echo "Usage: make <target> [VAR=value ...]"
@@ -85,6 +86,16 @@ render: ## Render an offline jam from FILE to OUT (default out.wav), e.g. FILE=t
 
 app: ## Build the standalone macOS JamMate.app bundle
 	uv run python scripts/build_macos_app.py
+
+installer: ## Build the pendrive macOS .pkg installer (JamMate.app + mrt2_base AI model)
+	uv run python scripts/build_macos_installer.py
+
+release-artifacts: ## Build standalone JamMate.app + fast-patch and full update archives in dist/
+	uv run python scripts/build_macos_app.py --package-release
+
+bump: ## Bump version across pyproject.toml, __init__.py, and Info.plist (VERSION=0.1.1)
+	$(if $(VERSION),,$(error VERSION is required, e.g. make bump VERSION=0.2.1))
+	uv run python scripts/bump_version.py "$(VERSION)"
 
 mrt-check: ## Generate 4 s with Magenta RT2 (MODEL=mrt2_small or mrt2_base) to check the model install
 	uv run mrt mlx generate --prompt "$(PROMPT)" --duration 4.0 --model=$(MODEL)

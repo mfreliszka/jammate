@@ -160,7 +160,7 @@ _PATTERNS: dict[tuple[StyleFamily, IntensityTier], DrumPattern] = {
         "rock",
         "low",
         {
-            DrumPiece.CLOSED_HAT: "x---x---x---x---",
+            DrumPiece.CLOSED_HAT: "x-g-x-g-x-g-x-g-",
             DrumPiece.SNARE: "----x-------x---",
             DrumPiece.KICK: "x-------x-------",
         },
@@ -195,7 +195,7 @@ _PATTERNS: dict[tuple[StyleFamily, IntensityTier], DrumPattern] = {
         "stoner_rock",
         "low",
         {
-            DrumPiece.CLOSED_HAT: "x---x---x---x---",
+            DrumPiece.CLOSED_HAT: "x-g-x-g-x-g-x-g-",
             DrumPiece.SNARE: "----x-------x---",
             DrumPiece.KICK: "x-----x-x-------",
         },

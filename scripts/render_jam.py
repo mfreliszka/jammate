@@ -494,9 +494,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--model-size",
-        choices=["mrt2_small", "mrt2_base"],
-        default="mrt2_small",
-        help="MRT2 model quality: mrt2_small (fast) or mrt2_base (high quality)",
+        choices=["mrt2_base", "mrt2_small"],
+        default="mrt2_base",
+        help="MRT2 model quality: mrt2_base (standard) or mrt2_small (legacy low-memory)",
     )
     parser.add_argument("--ai-gain", type=float, default=0.7, help="AI bus gain (0-4)")
     parser.add_argument(
