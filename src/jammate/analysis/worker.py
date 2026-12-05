@@ -152,6 +152,10 @@ class AnalysisWorker:
         """Set or clear a manual BPM override on the tempo tracker."""
         self._tempo.set_manual_bpm(manual_bpm)
 
+    def set_beats_per_bar(self, beats_per_bar: int) -> None:
+        """Update active meter `beats_per_bar` on the tempo tracker."""
+        self._tempo.set_beats_per_bar(beats_per_bar)
+
     def set_manual_key(self, manual_key: str | None) -> KeyEstimate:
         """Set or clear a manual key override on the key estimator."""
         return self._key.set_manual_key(manual_key)

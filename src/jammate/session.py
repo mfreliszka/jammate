@@ -174,6 +174,10 @@ class JamSession:
             frame_source=lambda: self.engine.processor.frames_processed,
             on_event=self._handle_event,
         )
+        set_worker_bpb = getattr(self.worker, "set_beats_per_bar", None)
+        if callable(set_worker_bpb):
+            set_worker_bpb(beats_per_bar)
+        self.midi_worker.set_beats_per_bar(beats_per_bar)
         if manual_key is not None:
             set_worker_key = getattr(self.worker, "set_manual_key", None)
             if callable(set_worker_key):
@@ -278,6 +282,10 @@ class JamSession:
         steps = meter_steps_per_bar(meter_tuple)
         frame = self.engine.processor.frames_processed
         self.beat_clock.set_beats_per_bar(beats, anchor_frame=frame)
+        set_worker_bpb = getattr(self.worker, "set_beats_per_bar", None)
+        if callable(set_worker_bpb):
+            set_worker_bpb(beats)
+        self.midi_worker.set_beats_per_bar(beats)
         self.drums.set_beats_per_bar(beats)
         self.ai_entry.set_beats_per_bar(beats)
         self.riff_detector.set_steps_per_bar(steps)

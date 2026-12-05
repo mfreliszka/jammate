@@ -172,6 +172,32 @@ def test_align_anchor_refines_phase_across_jittered_eighth_notes() -> None:
     assert abs(phase_error_seconds) < 0.01
 
 
+def test_align_anchor_places_downbeat_on_eighth_pair_over_louder_fourth_beat_pickup() -> None:
+    """Sparse 4/4 bass riff (`1`, `1&`, `4`) with a louder 4th-beat pickup and optional stray
+    pre-riff touch must anchor Beat 1 on `1` (not on the louder `4` pickup)."""
+    bpm = 100.0
+    fpb = frames_per_beat(bpm, SR)
+    lead_in_frames = round(1.35 * SR)
+    stray_touch = [_onset(0, strength=0.5)]
+    riff_onsets = [
+        _onset(
+            round(lead_in_frames + (bar * 4.0 + beat_off) * fpb),
+            strength=0.95 if beat_off == 3.0 else 0.45,
+        )
+        for bar in range(3)
+        for beat_off in (0.0, 0.5, 3.0)
+    ]
+
+    anchor = align_anchor(stray_touch + riff_onsets, bpm, SR)
+
+    pos_b1 = frame_to_beat(round(lead_in_frames + 8.0 * fpb), anchor, bpm, SR)
+    pos_b1_and = frame_to_beat(round(lead_in_frames + 8.5 * fpb), anchor, bpm, SR)
+    pos_b4 = frame_to_beat(round(lead_in_frames + 11.0 * fpb), anchor, bpm, SR)
+    assert pos_b1.beat == 1 and pos_b1.beat_phase == pytest.approx(0.0, abs=1e-2)
+    assert pos_b1_and.beat == 1 and pos_b1_and.beat_phase == pytest.approx(0.5, abs=1e-2)
+    assert pos_b4.beat == 4 and pos_b4.beat_phase == pytest.approx(0.0, abs=1e-2)
+
+
 # --- PLL phase correction, tempo smoothing & persistent-error re-anchor --------------------------
 
 

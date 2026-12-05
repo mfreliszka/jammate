@@ -241,10 +241,15 @@ def align_anchor(
     sub_residuals = np.abs(frames - (base_frame + sub_steps * half_fpb))
     aligned = sub_residuals <= 2.5 * tol_frames
     slot_strength = np.zeros(num_candidates, dtype=np.float64)
+    slot_counts = np.zeros(num_candidates, dtype=np.float64)
     if np.any(aligned):
-        np.add.at(slot_strength, sub_steps[aligned] % num_candidates, strengths[aligned])
+        target_slots = sub_steps[aligned] % num_candidates
+        np.add.at(slot_strength, target_slots, strengths[aligned])
+        np.add.at(slot_counts, target_slots, 1.0)
     else:
-        np.add.at(slot_strength, sub_steps % num_candidates, strengths)
+        target_slots = sub_steps % num_candidates
+        np.add.at(slot_strength, target_slots, strengths)
+        np.add.at(slot_counts, target_slots, 1.0)
 
     beat_support = np.array(
         [
@@ -253,10 +258,44 @@ def align_anchor(
         ],
         dtype=np.float64,
     )
-    phrase_start_bonus = np.zeros(num_candidates, dtype=np.float64)
-    phrase_start_bonus[0] = 0.2 * strengths[0]
+    # Metrical grouping cues (Povel & Essens):
+    # 1) A beat initiating an 8th-note cluster (k and k+1 active after a quiet k-1) is favored as
+    #    a phrase-head downbeat.
+    # 2) Anacrusis resolution: an isolated pickup beat at (k - 2) following >= 1 beat of rest
+    #    resolves forward onto downbeat k rather than stealing Beat 1.
+    grouping_bonus = np.zeros(num_candidates, dtype=np.float64)
+    for k in range(num_candidates):
+        prev_half = slot_strength[(k - 1) % num_candidates]
+        next_half = slot_strength[(k + 1) % num_candidates]
+        if (
+            slot_strength[k] > 0.0
+            and next_half > 0.25 * slot_strength[k]
+            and prev_half <= 0.15 * slot_strength[k]
+        ):
+            grouping_bonus[k] += 0.75 * (slot_strength[k] + next_half)
+        if beats_per_bar >= 3:
+            pickup = (k - 2) % num_candidates
+            gap_before_pickup = (
+                slot_strength[(k - 3) % num_candidates] + slot_strength[(k - 4) % num_candidates]
+            )
+            if (
+                slot_strength[k] > 0.0
+                and slot_strength[pickup] > 0.0
+                and gap_before_pickup <= 0.10 * slot_strength[pickup]
+                and prev_half <= 0.15 * slot_strength[pickup]
+            ):
+                grouping_bonus[k] += 0.55 * slot_strength[pickup]
 
-    total_score = slot_strength + 0.5 * beat_support + phrase_start_bonus
+    first_slot = int(sub_steps[0] % num_candidates)
+    phrase_start_bonus = np.zeros(num_candidates, dtype=np.float64)
+    if slot_counts[first_slot] >= 2 or len(frames) < 4:
+        phrase_start_bonus[first_slot] = 0.30 * slot_strength[first_slot]
+    elif len(frames) >= 2:
+        second_slot = int(sub_steps[1] % num_candidates)
+        if slot_counts[second_slot] >= 2:
+            phrase_start_bonus[second_slot] = 0.30 * slot_strength[second_slot]
+
+    total_score = slot_strength + 0.5 * beat_support + grouping_bonus + phrase_start_bonus
     best_slot = int(np.argmax(total_score))
     best_frame = base_frame + best_slot * half_fpb
 

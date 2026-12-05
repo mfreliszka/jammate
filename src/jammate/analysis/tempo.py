@@ -109,6 +109,56 @@ def grid_fit(
     return np.maximum(near - chance, 0.0)
 
 
+def phrase_period_fit(
+    recent: np.ndarray,
+    weights: np.ndarray,
+    beats_seconds: np.ndarray,
+    *,
+    beats_per_bar: int = 4,
+    tolerance_seconds: float = 0.045,
+) -> np.ndarray:
+    """Measure how strongly onsets repeat at 1-bar (`beats_per_bar * B`) and 2-bar lags beyond
+    Poisson chance. Disambiguates sparse syncopated 4/4 riffs from 3:2 (6/4) and 7:8/9:8 aliases."""
+    n = len(recent)
+    span = float(recent[-1] - recent[0]) if n >= 2 else 0.0
+    bar_periods = beats_per_bar * beats_seconds
+    # Only activate bar-cycle scoring once the window spans at least one full bar of EVERY
+    # candidate in the octave, so faster candidates never gain an unfair advantage early on.
+    if n < 5 or span < float(np.max(bar_periods)) + 2.0 * tolerance_seconds:
+        return np.zeros_like(beats_seconds)
+
+    diffs_matrix = recent[:, np.newaxis] - recent[np.newaxis, :]
+    lower_diffs = np.where(np.tril(np.ones((n, n), dtype=bool), k=-1), diffs_matrix, np.inf)
+    rate = (n - 1) / max(span, 1e-3)
+
+    best_excess = np.zeros_like(beats_seconds)
+    for mult, mult_weight in ((1.0, 1.0), (2.0, 0.75)):
+        lag = mult * bar_periods
+        if span < float(np.max(lag)) + 2.0 * tolerance_seconds:
+            continue
+        tol = np.maximum(tolerance_seconds, 0.022 * lag)
+        eligible = (recent[np.newaxis, :] - recent[0]) >= (
+            lag[:, np.newaxis] - 2.0 * tol[:, np.newaxis]
+        )
+        elig_weights = eligible * weights[np.newaxis, :]
+        w_sum = elig_weights.sum(axis=1)
+        valid = (w_sum > 0.0) & (eligible.sum(axis=1) >= 3)
+        if not np.any(valid):
+            continue
+
+        lag_valid = lag[valid][:, np.newaxis, np.newaxis]
+        min_err = np.min(np.abs(lower_diffs[np.newaxis, :, :] - lag_valid), axis=2)
+        tol_valid = tol[valid][:, np.newaxis]
+        matched = np.exp(-0.5 * (min_err / tol_valid) ** 2)
+        near_share = (matched * elig_weights[valid]).sum(axis=1) / w_sum[valid]
+        chance = 1.0 - np.exp(-math.sqrt(2.0 * math.pi) * tol[valid] * rate)
+
+        excess = np.zeros_like(beats_seconds)
+        excess[valid] = mult_weight * np.maximum(near_share - chance, 0.0)
+        best_excess = np.maximum(best_excess, excess)
+    return best_excess
+
+
 def _resolve_tempo_octave(
     bpm: float,
     recent: np.ndarray,
@@ -156,6 +206,8 @@ def estimate_tempo(
     config: TempoConfig,
     *,
     resolve_octave: bool = False,
+    beats_per_bar: int | None = None,
+    inertia_bpm: float | None = None,
 ) -> TempoEstimate | None:
     """The tempo of `onset_seconds` (ascending; the last one is now) in the octave around
     `reference_bpm`, or None while the recent onsets are too few or too sparse to show a pulse.
@@ -195,14 +247,36 @@ def estimate_tempo(
     alignment[usable] = np.abs(resultants)
     fit = np.zeros(periods_seconds.shape)
     fit[usable] = grid_fit(recent, weights, periods, resultants, config.timing_tolerance_seconds)
-    score = (fit * _LEVEL_WEIGHTS).sum(axis=0)
+    grid_score = (fit * _LEVEL_WEIGHTS).sum(axis=0)
+
+    bpb = config.beats_per_bar if beats_per_bar is None else max(1, int(beats_per_bar))
+    bar_fit = phrase_period_fit(recent, weights, beats_seconds, beats_per_bar=bpb)
+    combined_score = grid_score + 1.85 * bar_fit
+
+    selection_score = combined_score
+    if inertia_bpm is not None and inertia_bpm > 0.0:
+        cand_bpms = 60.0 / beats_seconds
+        prior = np.exp(-0.5 * (np.log2(cand_bpms / inertia_bpm) / 0.16) ** 2)
+        selection_score = combined_score * (0.85 + 0.15 * prior)
 
     # The edge candidates only serve the interpolation, so the result stays in the octave.
-    best = EDGE_STEPS + int(np.argmax(score[EDGE_STEPS:-EDGE_STEPS]))
-    offset_steps = _parabolic_peak(score[best - 1], score[best], score[best + 1])
+    coarse_best = EDGE_STEPS + int(np.argmax(selection_score[EDGE_STEPS:-EDGE_STEPS]))
+    best = coarse_best
+    interp_curve = combined_score
+    if grid_score[coarse_best] > 0.25 * float(np.max(grid_score)):
+        lo = max(EDGE_STEPS, coarse_best - 2)
+        hi = min(len(grid_score) - EDGE_STEPS - 1, coarse_best + 2)
+        local_idx = lo + int(np.argmax(grid_score[lo : hi + 1]))
+        if grid_score[local_idx] >= 0.90 * grid_score[coarse_best]:
+            best = local_idx
+            interp_curve = grid_score
+
+    offset_steps = _parabolic_peak(
+        interp_curve[best - 1], interp_curve[best], interp_curve[best + 1]
+    )
     beat_seconds = beats_seconds[best] * 2.0 ** (offset_steps / STEPS_PER_OCTAVE)
     bpm = min(max(60.0 / beat_seconds, config.min_bpm), config.max_bpm)
-    clarity = float(alignment[:, best].max())
+    clarity = float(max(alignment[:, best].max(), min(0.98, float(bar_fit[best]) * 1.35)))
     if resolve_octave:
         resolved_bpm = _resolve_tempo_octave(bpm, recent, weights, diffs, med_ioi, config)
         if resolved_bpm != bpm:
@@ -261,10 +335,13 @@ class TempoTracker:
             self._bpm = None
             self._locked = False
             self._confidence = 0.0
+        self._beats_per_bar: int = self._config.beats_per_bar
         self._run_estimates = 0  # agreeing estimates in the current run (searching)
         self._run_start_seconds = 0.0
         self._search_misses = 0
         self._disagreeing_since_seconds: float | None = None  # locked only
+        self._locked_since_seconds: float | None = None
+        self._last_track_seconds: float | None = None
         self._reported = self.state
 
     @property
@@ -274,6 +351,16 @@ class TempoTracker:
     @property
     def state(self) -> TempoState:
         return TempoState(bpm=self._bpm, confidence=self._confidence, locked=self._locked)
+
+    @property
+    def beats_per_bar(self) -> int:
+        return self._beats_per_bar
+
+    def set_beats_per_bar(self, beats_per_bar: int) -> None:
+        """Update active meter `beats_per_bar` (`4` for `4/4`, `3` for `3/4`, `6` for `6/8`)."""
+        if beats_per_bar < 1:
+            raise ValueError(f"beats_per_bar must be >= 1, got {beats_per_bar}")
+        self._beats_per_bar = int(beats_per_bar)
 
     def set_manual_bpm(self, manual_bpm: float | None) -> TempoState:
         """Set or clear a manual BPM override."""
@@ -286,6 +373,8 @@ class TempoTracker:
                 self._run_estimates = 0
                 self._search_misses = 0
                 self._disagreeing_since_seconds = None
+                self._locked_since_seconds = None
+                self._last_track_seconds = None
                 self._reported = self.state
             return self.state
         clamped = float(manual_bpm)
@@ -300,6 +389,8 @@ class TempoTracker:
         self._confidence = 1.0
         self._search_misses = 0
         self._disagreeing_since_seconds = None
+        self._locked_since_seconds = None
+        self._last_track_seconds = None
         self._reported = self.state
         return self.state
 
@@ -310,6 +401,8 @@ class TempoTracker:
         self._run_start_seconds = 0.0
         self._search_misses = 0
         self._disagreeing_since_seconds = None
+        self._locked_since_seconds = None
+        self._last_track_seconds = None
         if self._manual_bpm is not None:
             self._bpm = self._manual_bpm
             self._locked = True
@@ -355,12 +448,22 @@ class TempoTracker:
     def _search(self, onset_seconds: np.ndarray, now_seconds: float) -> None:
         config = self._config
         if self._run_estimates > 0 and self._bpm is not None:
-            estimate = estimate_tempo(onset_seconds, self._bpm, config, resolve_octave=True)
+            estimate = estimate_tempo(
+                onset_seconds,
+                self._bpm,
+                config,
+                resolve_octave=True,
+                beats_per_bar=self._beats_per_bar,
+            )
             if estimate is None:
                 return
             if not self._agrees(estimate, self._bpm):
                 pref_est = estimate_tempo(
-                    onset_seconds, config.preferred_bpm, config, resolve_octave=True
+                    onset_seconds,
+                    config.preferred_bpm,
+                    config,
+                    resolve_octave=True,
+                    beats_per_bar=self._beats_per_bar,
                 )
                 if pref_est is not None and self._agrees(pref_est, self._bpm):
                     estimate = pref_est
@@ -375,6 +478,8 @@ class TempoTracker:
                     and estimate.significance >= config.lock_significance
                 ):
                     self._locked = True
+                    self._locked_since_seconds = now_seconds
+                    self._last_track_seconds = now_seconds
                     self._confidence = max(self._confidence, estimate.clarity)
                     self._disagreeing_since_seconds = None
                 return
@@ -386,7 +491,11 @@ class TempoTracker:
 
     def _start_run(self, onset_seconds: np.ndarray, now_seconds: float) -> None:
         estimate = estimate_tempo(
-            onset_seconds, self._config.preferred_bpm, self._config, resolve_octave=True
+            onset_seconds,
+            self._config.preferred_bpm,
+            self._config,
+            resolve_octave=True,
+            beats_per_bar=self._beats_per_bar,
         )
         if estimate is None:
             return
@@ -400,19 +509,52 @@ class TempoTracker:
     def _track(self, onset_seconds: np.ndarray, now_seconds: float) -> None:
         assert self._bpm is not None
         config = self._config
-        estimate = estimate_tempo(onset_seconds, self._bpm, config)
+        estimate = estimate_tempo(
+            onset_seconds,
+            self._bpm,
+            config,
+            beats_per_bar=self._beats_per_bar,
+            inertia_bpm=self._bpm,
+        )
         if estimate is None:
             return
+
+        bar_seconds = max(0.5, self._beats_per_bar * 60.0 / self._bpm)
+        in_hold = (
+            self._locked_since_seconds is not None
+            and (now_seconds - self._locked_since_seconds)
+            < config.hold_bars_after_lock * bar_seconds
+        )
+        prev_t = self._last_track_seconds if self._last_track_seconds is not None else now_seconds
+        dt_seconds = max(0.05, now_seconds - prev_t)
+        self._last_track_seconds = now_seconds
+
         if self._agrees(estimate, self._bpm):
-            self._bpm += config.adaptation * (estimate.bpm - self._bpm)
+            if not in_hold or estimate.clarity >= 0.85:
+                slew_rate = (
+                    min(0.6, config.max_bpm_slew_per_bar)
+                    if in_hold
+                    else config.max_bpm_slew_per_bar
+                )
+                max_delta = slew_rate * (dt_seconds / bar_seconds)
+                gain = min(0.05, config.adaptation) if in_hold else config.adaptation
+                raw_delta = gain * (estimate.bpm - self._bpm)
+                self._bpm += max(-max_delta, min(max_delta, raw_delta))
             self._disagreeing_since_seconds = None
             self._move_confidence(estimate.clarity)
             return
+
+        if in_hold:
+            # Hold the initial tempo decision steady across the post-lock stabilization window.
+            self._disagreeing_since_seconds = None
+            return
+
         self._move_confidence(0.0)
         if self._disagreeing_since_seconds is None:
             self._disagreeing_since_seconds = now_seconds
         elif now_seconds - self._disagreeing_since_seconds >= config.unlock_seconds:
             self._locked = False
+            self._locked_since_seconds = None
             self._start_run(onset_seconds, now_seconds)
 
     def _move_confidence(self, support: float) -> None:

@@ -517,6 +517,7 @@ class RiffDetector:
         self._two_bar_phase: int = 0
         self._silent_bars: int = 0
         self._last_recalled_entry: RiffMemoryEntry | None = None
+        self._pending_change_bars: list[BarFingerprint] = []
 
         # Event-stream state for live / offline BeatClock-driven bar evaluation:
         self._onsets: deque[OnsetEvent] = deque(maxlen=512)
@@ -562,6 +563,7 @@ class RiffDetector:
         self._two_bar_phase = 0
         self._silent_bars = 0
         self._last_recalled_entry = None
+        self._pending_change_bars.clear()
         self._onsets.clear()
         self._notes.clear()
         self._silences.clear()
@@ -674,6 +676,7 @@ class RiffDetector:
                 self._active_riff_id = None
                 self._riff_iteration = 0
                 self._two_bar_phase = 0
+                self._pending_change_bars.clear()
             return RiffDetectionResult(
                 bar_index=bar_fp.bar_index,
                 fingerprint=bar_fp,
@@ -694,6 +697,7 @@ class RiffDetector:
             if current_entry is not None:
                 sim = self._similarity_to_entry(bar_fp, prev_bar, current_entry)
                 if sim >= self._config.riff_change_threshold:
+                    self._pending_change_bars.clear()
                     if current_entry.window_bars == 2:
                         self._two_bar_phase = (self._two_bar_phase + 1) % 2
                         inc = self._two_bar_phase == 0
@@ -724,18 +728,47 @@ class RiffDetector:
                     )
 
                 # Bar diverged below riff_change_threshold!
-                # Check if it matches an earlier riff in SessionMemory.
+                # Require `riff_change_confirm_bars` consecutive diverging bars before switching so
+                # single-bar fills, variations, and improvised solos never jerk the groove.
+                self._pending_change_bars.append(bar_fp)
+                confirm_bars = self._config.riff_change_confirm_bars
+                if len(self._pending_change_bars) < confirm_bars:
+                    if current_entry.window_bars == 2:
+                        self._two_bar_phase = (self._two_bar_phase + 1) % 2
+                        if self._two_bar_phase == 0:
+                            self._riff_iteration += 1
+                    else:
+                        self._riff_iteration += 1
+                    self._riff_changed = False
+                    self._last_recalled_entry = current_entry
+                    return RiffDetectionResult(
+                        bar_index=bar_fp.bar_index,
+                        fingerprint=bar_fp,
+                        riff_id=self._active_riff_id,
+                        riff_iteration=self._riff_iteration,
+                        riff_changed=False,
+                        similarity=sim,
+                        recalled_entry=current_entry,
+                    )
+
+                cand_prev = (
+                    self._pending_change_bars[-2]
+                    if len(self._pending_change_bars) >= 2
+                    else prev_bar
+                )
+                # Check if the confirmed diverging phrase matches an earlier riff in SessionMemory.
                 match = self._memory.find_match(
                     bar_fp,
-                    prev_bar,
+                    cand_prev,
                     config=self._config,
                     threshold=self._config.riff_lock_similarity,
                     exclude_riff_id=current_entry.riff_id,
                 )
                 if match is not None:
                     matched_entry, match_sim = match
+                    self._pending_change_bars.clear()
                     self._active_riff_id = matched_entry.riff_id
-                    self._riff_iteration = 1
+                    self._riff_iteration = 2 if confirm_bars >= 2 else 1
                     self._two_bar_phase = 1 if matched_entry.window_bars == 2 else 0
                     self._riff_changed = True
                     updated = self._memory.record_play(
@@ -762,34 +795,122 @@ class RiffDetector:
                         recalled_entry=updated,
                     )
 
-                # Otherwise mint a new riff_id on this bar boundary.
-                new_id = self._memory.next_riff_id()
-                new_entry = self._memory.store(
-                    RiffMemoryEntry(
-                        riff_id=new_id,
-                        fingerprint=bar_fp,
-                        accent_mask=bar_fp.onset_mask,
-                        preferred_drum_pattern_id=preferred_drum_pattern_id,
-                        preferred_intensity_tier=preferred_intensity_tier,
-                        estimated_key=estimated_key,
-                        bass_register=bass_register,
-                        times_played=1,
-                        last_seen_bar=bar_fp.bar_index,
+                if confirm_bars == 1:
+                    self._pending_change_bars.clear()
+                    new_id = self._memory.next_riff_id()
+                    new_entry = self._memory.store(
+                        RiffMemoryEntry(
+                            riff_id=new_id,
+                            fingerprint=bar_fp,
+                            accent_mask=bar_fp.onset_mask,
+                            preferred_drum_pattern_id=preferred_drum_pattern_id,
+                            preferred_intensity_tier=preferred_intensity_tier,
+                            estimated_key=estimated_key,
+                            bass_register=bass_register,
+                            times_played=1,
+                            last_seen_bar=bar_fp.bar_index,
+                        )
                     )
-                )
-                self._active_riff_id = new_id
-                self._riff_iteration = 1
-                self._two_bar_phase = 0
-                self._riff_changed = True
-                self._last_recalled_entry = new_entry
+                    self._active_riff_id = new_id
+                    self._riff_iteration = 1
+                    self._two_bar_phase = 0
+                    self._riff_changed = True
+                    self._last_recalled_entry = new_entry
+                    return RiffDetectionResult(
+                        bar_index=bar_fp.bar_index,
+                        fingerprint=bar_fp,
+                        riff_id=new_id,
+                        riff_iteration=1,
+                        riff_changed=True,
+                        similarity=sim,
+                        recalled_entry=new_entry,
+                    )
+
+                if cand_prev is not None:
+                    sim_new_1 = fingerprint_similarity(bar_fp, cand_prev, self._config)
+                    if sim_new_1 >= self._config.riff_lock_similarity:
+                        self._pending_change_bars.clear()
+                        new_id = self._memory.next_riff_id()
+                        new_entry = self._memory.store(
+                            RiffMemoryEntry(
+                                riff_id=new_id,
+                                fingerprint=cand_prev,
+                                accent_mask=_blend_accent_mask(
+                                    cand_prev.onset_mask, bar_fp.onset_mask
+                                ),
+                                preferred_drum_pattern_id=preferred_drum_pattern_id,
+                                preferred_intensity_tier=preferred_intensity_tier,
+                                estimated_key=estimated_key,
+                                bass_register=bass_register,
+                                times_played=2,
+                                last_seen_bar=bar_fp.bar_index,
+                            )
+                        )
+                        self._active_riff_id = new_id
+                        self._riff_iteration = 2
+                        self._two_bar_phase = 0
+                        self._riff_changed = True
+                        self._last_recalled_entry = new_entry
+                        return RiffDetectionResult(
+                            bar_index=bar_fp.bar_index,
+                            fingerprint=bar_fp,
+                            riff_id=new_id,
+                            riff_iteration=2,
+                            riff_changed=True,
+                            similarity=sim_new_1,
+                            recalled_entry=new_entry,
+                        )
+
+                if len(self._pending_change_bars) >= 4:
+                    p0, p1, p2, p3 = self._pending_change_bars[-4:]
+                    sim_new_2 = two_bar_similarity((p0, p1), (p2, p3), self._config)
+                    if sim_new_2 >= self._config.riff_lock_similarity:
+                        self._pending_change_bars.clear()
+                        new_id = self._memory.next_riff_id()
+                        new_entry = self._memory.store(
+                            RiffMemoryEntry(
+                                riff_id=new_id,
+                                fingerprint=p0,
+                                second_bar_fingerprint=p1,
+                                accent_mask=_blend_accent_mask(p0.onset_mask, p2.onset_mask),
+                                preferred_drum_pattern_id=preferred_drum_pattern_id,
+                                preferred_intensity_tier=preferred_intensity_tier,
+                                estimated_key=estimated_key,
+                                bass_register=bass_register,
+                                times_played=2,
+                                last_seen_bar=bar_fp.bar_index,
+                            )
+                        )
+                        self._active_riff_id = new_id
+                        self._riff_iteration = 2
+                        self._two_bar_phase = 0
+                        self._riff_changed = True
+                        self._last_recalled_entry = new_entry
+                        return RiffDetectionResult(
+                            bar_index=bar_fp.bar_index,
+                            fingerprint=bar_fp,
+                            riff_id=new_id,
+                            riff_iteration=2,
+                            riff_changed=True,
+                            similarity=sim_new_2,
+                            recalled_entry=new_entry,
+                        )
+
+                # Diverging bars do not repeat yet (e.g. an improvised solo): keep bounded pending
+                # buffer and hold the current groove steady without minting junk riffs.
+                if len(self._pending_change_bars) > 4:
+                    self._pending_change_bars = self._pending_change_bars[-4:]
+                self._riff_iteration += 1
+                self._riff_changed = False
+                self._last_recalled_entry = current_entry
                 return RiffDetectionResult(
                     bar_index=bar_fp.bar_index,
                     fingerprint=bar_fp,
-                    riff_id=new_id,
-                    riff_iteration=1,
-                    riff_changed=True,
+                    riff_id=self._active_riff_id,
+                    riff_iteration=self._riff_iteration,
+                    riff_changed=False,
                     similarity=sim,
-                    recalled_entry=new_entry,
+                    recalled_entry=current_entry,
                 )
 
         # Case 2: No active riff locked yet (or after a multi-bar silence).

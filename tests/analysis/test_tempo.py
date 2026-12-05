@@ -395,3 +395,65 @@ def test_held_notes_give_no_tempo() -> None:
 
     assert not any(isinstance(e.event, TempoUpdate) for e in events)
     assert replay(e.event for e in events).bpm is None
+
+
+@pytest.mark.parametrize("second_eighth_ms", [180, 215, 250, 300, 355, 395, 430])
+def test_sparse_4_4_bass_riff_locks_at_100_bpm_without_3_to_2_alias(
+    second_eighth_ms: int,
+) -> None:
+    """Two 8ths on beat 1 (`1`, `1&`) + 4th quarter note (`4`) in 4/4 @ 100 BPM must lock ~100 BPM
+    (never 150 BPM 6/4 alias), even when the 2nd 8th is rushed, swung, or triplet-timed."""
+    bass_cfg = AnalysisConfig(instrument="bass")
+    dt = second_eighth_ms / 1000.0
+    times = np.array([bar * 2.40 + rel for bar in range(6) for rel in (0.0, dt, 1.80)])
+
+    tracker, updates = _track(times, bass_cfg)
+
+    assert tracker.state.locked
+    assert tracker.state.bpm == pytest.approx(100.0, abs=1.2)
+    assert _unlocks(updates) == 0
+
+
+@pytest.mark.parametrize("silent_wait_ms", [1320, 1420, 1500, 1600, 1700])
+def test_sparse_4_4_bass_riff_tracks_true_bar_tempo_across_silent_gap_drift(
+    silent_wait_ms: int,
+) -> None:
+    """When counting 2.5 beats of silence without drums drifts by +/- 200 ms, the 4-beat bar cycle
+    must lock to the true 4/4 BPM (`240 / bar_seconds`) rather than 7/8 or 9/8 subdivisions."""
+    bass_cfg = AnalysisConfig(instrument="bass")
+    gap = silent_wait_ms / 1000.0
+    bar_seconds = 0.30 + gap + 0.60
+    expected_bpm = 240.0 / bar_seconds
+    times = np.array(
+        [bar * bar_seconds + rel for bar in range(6) for rel in (0.0, 0.30, 0.30 + gap)]
+    )
+
+    tracker, updates = _track(times, bass_cfg)
+
+    assert tracker.state.locked
+    assert tracker.state.bpm == pytest.approx(expected_bpm, abs=1.2)
+    assert _unlocks(updates) == 0
+
+
+def test_two_bar_post_lock_hold_and_syncopated_fill_keep_tempo_steady() -> None:
+    """Immediately after locking and during a 1-2 bar syncopated fill, the drummer holds steady."""
+    riff_100 = onset_times(100, "x.xx..x.", bars=4, steps_per_beat=2, jitter_seconds=0.012, seed=21)
+    # 1.5 bars of wild off-grid triplet/polyrhythm fill right after lock, then back to 100 BPM
+    fill_start = riff_100[-1] + 0.35
+    fill = fill_start + np.array([0.0, 0.22, 0.44, 0.88, 1.31, 1.75, 2.19, 2.63])
+    resume = onset_times(
+        100,
+        "x.xx..x.",
+        bars=4,
+        steps_per_beat=2,
+        jitter_seconds=0.012,
+        start_seconds=fill[-1] + 0.40,
+        seed=22,
+    )
+
+    tracker, updates = _track(np.concatenate([riff_100, fill, resume]))
+
+    assert _unlocks(updates) == 0
+    assert tracker.state.locked
+    locked_bpms = [u.bpm for u in updates if u.locked and u.bpm is not None]
+    assert all(abs(b - 100.0) <= 1.5 for b in locked_bpms)

@@ -296,7 +296,7 @@ class TempoConfig(BaseModel):
         description="Time constant of the onset weights: recent onsets count most.",
     )
     min_onsets: int = Field(
-        default=4, ge=3, description="Onsets in the window needed for an estimate."
+        default=5, ge=3, description="Onsets in the window needed for an estimate."
     )
     timing_tolerance_seconds: float = Field(
         default=0.025,
@@ -309,7 +309,7 @@ class TempoConfig(BaseModel):
         description="Sparser onsets (median gap above this) give no estimate: no pulse to hear.",
     )
     agreement_percent: float = Field(
-        default=3.8,
+        default=4.5,
         gt=0.0,
         lt=20.0,
         description="Two tempo estimates within this many percent agree.",
@@ -321,29 +321,50 @@ class TempoConfig(BaseModel):
         description="Only an estimate at least this clear can lock or keep the tempo.",
     )
     lock_seconds: float = Field(
-        default=1.5,
+        default=1.7,
         ge=0.0,
         description="Estimates must agree this long, and `lock_estimates` times, to lock.",
     )
     lock_estimates: int = Field(default=4, ge=2)
     lock_significance: float = Field(
-        default=6.0,
+        default=6.2,
         ge=0.0,
         description=(
             "To lock, the latest estimate's effective onset count x clarity^2 must reach this. "
             "A few random onsets always fit some grid; this asks for enough of them."
         ),
     )
+    hold_bars_after_lock: float = Field(
+        default=2.0,
+        ge=0.0,
+        le=16.0,
+        description=(
+            "Bars immediately after locking during which the tempo lock cannot be dropped and "
+            "BPM slew is tightly bounded."
+        ),
+    )
     unlock_seconds: float = Field(
-        default=2.2,
+        default=4.8,
         gt=0.0,
         description="A locked tempo is dropped after this long of disagreeing estimates.",
     )
     adaptation: float = Field(
-        default=0.25,
+        default=0.08,
         gt=0.0,
         le=1.0,
         description="A locked tempo moves this fraction of the way to each agreeing estimate.",
+    )
+    max_bpm_slew_per_bar: float = Field(
+        default=1.8,
+        gt=0.0,
+        le=30.0,
+        description="Maximum locked BPM adjustment rate in BPM per bar.",
+    )
+    beats_per_bar: int = Field(
+        default=4,
+        ge=1,
+        le=16,
+        description="Active meter beats per bar used for bar-cycle periodicity scoring.",
     )
     confidence_rate: float = Field(
         default=0.25,
@@ -577,10 +598,16 @@ class RiffConfig(BaseModel):
         description="Minimum similarity score to lock or continue a riff.",
     )
     riff_change_threshold: float = Field(
-        default=0.58,
+        default=0.52,
         gt=0.0,
         le=1.0,
         description="Similarity score below which a playing bar flags a riff change.",
+    )
+    riff_change_confirm_bars: int = Field(
+        default=2,
+        ge=1,
+        le=8,
+        description="Consecutive diverging bars required to confirm switching away from a riff.",
     )
     max_riffs: int = Field(
         default=16,
@@ -623,13 +650,13 @@ class BeatClockConfig(BaseModel):
         description="Beats per bar (4 for 4/4, 3 for 3/4, 6 for 6/8).",
     )
     phase_correction_gain: float = Field(
-        default=0.25,
+        default=0.22,
         gt=0.0,
         le=1.0,
         description="Fraction of an onset's timing error applied to the clock anchor.",
     )
     max_phase_correction_seconds: float = Field(
-        default=0.008,
+        default=0.006,
         gt=0.0,
         description=(
             "Maximum phase correction applied from a single onset (< 10 ms hop so beat progress "
@@ -637,7 +664,7 @@ class BeatClockConfig(BaseModel):
         ),
     )
     tempo_smoothing: float = Field(
-        default=0.3,
+        default=0.15,
         gt=0.0,
         le=1.0,
         description="Fraction of the way the clock's BPM moves toward a new locked estimate.",
@@ -654,12 +681,12 @@ class BeatClockConfig(BaseModel):
         description="Beat phase error above which an onset counts toward a persistent re-anchor.",
     )
     reanchor_onsets: int = Field(
-        default=6,
+        default=8,
         ge=2,
         description="Consecutive large-error onsets required before re-anchoring the clock.",
     )
     reanchor_seconds: float = Field(
-        default=1.5,
+        default=3.6,
         gt=0.0,
         description="Minimum duration of persistent large phase error before re-anchoring.",
     )
@@ -748,7 +775,7 @@ class DrumConfig(BaseModel):
         default=8, ge=1, description="Play a 1-bar drum fill every Nth bar while playing."
     )
     silence_hold_bars: float = Field(
-        default=0.75,
+        default=1.0,
         gt=0.0,
         description="Bars of silence before the drummer drops to a lighter holding groove.",
     )

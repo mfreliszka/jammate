@@ -162,18 +162,54 @@ def test_switching_to_contrasting_riff_sets_riff_changed_and_mints_riff_b() -> N
     r2 = detector.observe_bar(_make_bar_fp(2, riff_a))
     assert r2.riff_id == "riff_A"
 
-    # Switch to contrasting riff B on bar 3
+    # Bar 3 (1st bar of contrasting riff B): held on riff_A by 2-bar hysteresis so 1-bar fills
+    # never abruptly trigger crashes or drop the groove.
     r3 = detector.observe_bar(_make_bar_fp(3, riff_b))
-    assert r3.riff_changed is True
-    assert r3.riff_id == "riff_B"
-    assert r3.riff_iteration == 1
+    assert r3.riff_changed is False
+    assert r3.riff_id == "riff_A"
 
-    # Continue riff B on bar 4
+    # Bar 4 (2nd consecutive bar of riff B): confirms switch to riff_B!
     r4 = detector.observe_bar(_make_bar_fp(4, riff_b))
-    assert r4.riff_changed is False
+    assert r4.riff_changed is True
     assert r4.riff_id == "riff_B"
     assert r4.riff_iteration == 2
     assert len(detector.memory) == 2
+
+    # Bar 5 continues riff B smoothly
+    r5 = detector.observe_bar(_make_bar_fp(5, riff_b))
+    assert r5.riff_changed is False
+    assert r5.riff_id == "riff_B"
+    assert r5.riff_iteration == 3
+
+
+def test_single_bar_fill_and_free_solo_hold_active_riff_without_false_switches() -> None:
+    detector = RiffDetector()
+    riff_a = [(0, "E2"), (2, "E2"), (4, "G2"), (8, "A2"), (12, "E2")]
+    one_bar_fill = [(0, "D3"), (3, "C3"), (7, "B2"), (11, "A2"), (14, "G2")]
+
+    detector.observe_bar(_make_bar_fp(1, riff_a))
+    detector.observe_bar(_make_bar_fp(2, riff_a))
+
+    # 1-bar turnaround fill on bar 3 followed by riff_A on bar 4 -> stays on riff_A throughout
+    r_fill = detector.observe_bar(_make_bar_fp(3, one_bar_fill))
+    assert r_fill.riff_id == "riff_A"
+    assert r_fill.riff_changed is False
+    r_back = detector.observe_bar(_make_bar_fp(4, riff_a))
+    assert r_back.riff_id == "riff_A"
+    assert r_back.riff_changed is False
+    assert len(detector.memory) == 1
+
+    # 3 distinct improvised solo bars -> holds riff_A without minting junk riffs
+    solo_bars = [
+        [(1, "E4"), (5, "G4"), (9, "A4"), (13, "B4")],
+        [(0, "D4"), (6, "B3"), (12, "G3")],
+        [(2, "F#4"), (4, "E4"), (10, "D4"), (15, "A3")],
+    ]
+    for idx, notes in enumerate(solo_bars, start=5):
+        res = detector.observe_bar(_make_bar_fp(idx, notes))
+        assert res.riff_id == "riff_A"
+        assert res.riff_changed is False
+    assert len(detector.memory) == 1
 
 
 def test_a_to_b_to_a_recalls_riff_a_metadata_from_session_memory() -> None:
@@ -197,7 +233,7 @@ def test_a_to_b_to_a_recalls_riff_a_metadata_from_session_memory() -> None:
     )
     assert r2.riff_id == "riff_A"
 
-    # Play contrasting riff B for 2 bars with high-tier groove
+    # Play contrasting riff B for 2 bars with high-tier groove -> confirms on bar 4
     r3 = detector.observe_bar(
         _make_bar_fp(3, riff_b),
         preferred_drum_pattern_id="stoner_high",
@@ -205,8 +241,8 @@ def test_a_to_b_to_a_recalls_riff_a_metadata_from_session_memory() -> None:
         estimated_key="C major",
         bass_register="mid",
     )
-    assert r3.riff_id == "riff_B"
-    assert r3.riff_changed is True
+    assert r3.riff_id == "riff_A"
+    assert r3.riff_changed is False
 
     r4 = detector.observe_bar(
         _make_bar_fp(4, riff_b),
@@ -216,21 +252,26 @@ def test_a_to_b_to_a_recalls_riff_a_metadata_from_session_memory() -> None:
         bass_register="mid",
     )
     assert r4.riff_id == "riff_B"
+    assert r4.riff_changed is True
     assert r4.riff_iteration == 2
 
-    # Return to riff A on bar 5: must match riff_A in SessionMemory and recall its metadata
+    # Return to riff A across bars 5 & 6: confirms recall of riff_A on bar 6
     r5 = detector.observe_bar(_make_bar_fp(5, riff_a))
-    assert r5.riff_changed is True
-    assert r5.riff_id == "riff_A"
-    assert r5.riff_iteration == 1
-    assert r5.recalled_entry is not None
-    assert r5.recalled_entry.riff_id == "riff_A"
-    assert r5.recalled_entry.preferred_drum_pattern_id == "stoner_mid"
-    assert r5.recalled_entry.preferred_intensity_tier == "mid"
-    assert r5.recalled_entry.estimated_key == "E minor"
-    assert r5.recalled_entry.bass_register == "low"
-    assert r5.recalled_entry.times_played == 3
-    assert r5.recalled_entry.last_seen_bar == 5
+    assert r5.riff_id == "riff_B"
+    assert r5.riff_changed is False
+
+    r6 = detector.observe_bar(_make_bar_fp(6, riff_a))
+    assert r6.riff_changed is True
+    assert r6.riff_id == "riff_A"
+    assert r6.riff_iteration == 2
+    assert r6.recalled_entry is not None
+    assert r6.recalled_entry.riff_id == "riff_A"
+    assert r6.recalled_entry.preferred_drum_pattern_id == "stoner_mid"
+    assert r6.recalled_entry.preferred_intensity_tier == "mid"
+    assert r6.recalled_entry.estimated_key == "E minor"
+    assert r6.recalled_entry.bass_register == "low"
+    assert r6.recalled_entry.times_played == 3
+    assert r6.recalled_entry.last_seen_bar == 6
     assert len(detector.memory) == 2
 
 

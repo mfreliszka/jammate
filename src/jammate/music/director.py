@@ -181,7 +181,7 @@ class BandDirector:
             trigger_fill_now = True
             trigger_crash_now = True
             ai_role = "tight_root"
-            effective_fi = _clamp(user_fi - 0.25, 0.0, 1.0)
+            effective_fi = _clamp(user_fi - 0.12, 0.0, 1.0)
 
         # 3. Solo / high-register space: thin AI accompaniment so high solos aren't buried.
         if state.bass_register == "high":

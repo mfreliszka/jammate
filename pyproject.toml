@@ -1,6 +1,6 @@
 [project]
 name = "jammate"
-version = "0.1.3"
+version = "0.1.4"
 description = "Local real-time AI jam band for Electric Guitar & Bass on Apple Silicon: streaming DSP, lock-free sample-accurate drums, and hybrid physical-modeling + Magenta RT2 MLX accompaniment."
 readme = "README.md"
 license = { file = "LICENSE" }

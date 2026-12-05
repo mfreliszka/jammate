@@ -225,7 +225,7 @@ class DrummerController:
             directive.recalled_accent_mask is not None
             and len(directive.recalled_accent_mask) == self.accent_tracker.steps_per_bar
         ):
-            self.accent_tracker.set_accent_profile(directive.recalled_accent_mask)
+            self.accent_tracker.blend_accent_profile(directive.recalled_accent_mask, weight=0.55)
         if directive.recalled_pattern_id is not None:
             pat_id = directive.recalled_pattern_id
             for meter_suffix in ("_3_4", "_6_8"):

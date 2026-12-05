@@ -117,11 +117,11 @@ def test_a_b_a_groove_recall_restores_pattern_and_accent_mask() -> None:
     )
     assert res_a2.riff_id == "riff_A"
 
-    # Bars 3-4 transition to Riff B with preferred pattern "stoner_rock_low".
+    # Bars 3-4 transition to Riff B with preferred pattern "stoner_rock_low" (2-bar confirmation).
     res_b1 = detector.observe_bar(fp_b, preferred_drum_pattern_id="stoner_rock_low")
-    assert res_b1.riff_id == "riff_B"
-    assert res_b1.riff_changed is True
-    detector.observe_bar(
+    assert res_b1.riff_id == "riff_A"
+    assert res_b1.riff_changed is False
+    res_b2 = detector.observe_bar(
         BarFingerprint(
             bar_index=4,
             onset_mask=mask_b,
@@ -131,11 +131,26 @@ def test_a_b_a_groove_recall_restores_pattern_and_accent_mask() -> None:
         ),
         preferred_drum_pattern_id="stoner_rock_low",
     )
+    assert res_b2.riff_id == "riff_B"
+    assert res_b2.riff_changed is True
 
-    # Bar 5 returns to Riff A (`A -> B -> A`).
-    res_a_recall = detector.observe_bar(
+    # Bars 5-6 return to Riff A (`A -> B -> A`), confirming recall on bar 6.
+    res_a_pre = detector.observe_bar(
         BarFingerprint(
             bar_index=5,
+            onset_mask=mask_a,
+            pitch_classes=fp_a.pitch_classes,
+            root_pc=fp_a.root_pc,
+            mean_intensity=0.75,
+        ),
+        preferred_drum_pattern_id="stoner_rock_low",
+    )
+    assert res_a_pre.riff_id == "riff_B"
+    assert res_a_pre.riff_changed is False
+
+    res_a_recall = detector.observe_bar(
+        BarFingerprint(
+            bar_index=6,
             onset_mask=mask_a,
             pitch_classes=fp_a.pitch_classes,
             root_pc=fp_a.root_pc,
@@ -147,21 +162,21 @@ def test_a_b_a_groove_recall_restores_pattern_and_accent_mask() -> None:
     assert res_a_recall.riff_changed is True
 
     director = BandDirector()
-    state_bar5 = _playing_state(
-        bar=5,
+    state_bar6 = _playing_state(
+        bar=6,
         riff_id=res_a_recall.riff_id,
         riff_iteration=res_a_recall.riff_iteration,
         riff_changed=False,
     )
-    directive = director.evaluate(state_bar5, detector.memory)
+    directive = director.evaluate(state_bar6, detector.memory)
     assert directive.recalled_pattern_id == "stoner_rock_high"
     assert directive.recalled_accent_mask is not None
     assert directive.recalled_accent_mask[3] > 0.7
 
     controller = DrummerController(DrumConfig(), manual_bpm_active=True)
-    controller.update(state_bar5)
-    controller.apply_directive(directive, current_bar=5)
-    pat = controller.pattern_for_bar(5)
+    controller.update(state_bar6)
+    controller.apply_directive(directive, current_bar=6)
+    pat = controller.pattern_for_bar(6)
     assert pat is not None
     assert pat.name == "stoner_rock_high"
     assert controller.accent_profile[3] > 0.7

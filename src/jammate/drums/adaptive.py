@@ -72,6 +72,31 @@ class AccentTracker:
             )
         self._override_profile = tuple(max(0.0, min(1.0, float(v))) for v in profile)
 
+    def blend_accent_profile(
+        self,
+        profile: Sequence[float] | None,
+        *,
+        weight: float = 0.55,
+    ) -> None:
+        """Smoothly blend a recalled accent profile into the active tracker profile."""
+        if profile is None:
+            self._override_profile = None
+            return
+        if len(profile) != self._steps_per_bar:
+            raise ValueError(
+                f"accent profile must have {self._steps_per_bar} steps, got {len(profile)}"
+            )
+        target = tuple(max(0.0, min(1.0, float(v))) for v in profile)
+        if not self._bars and self._override_profile is None:
+            self._override_profile = target
+            return
+        w = max(0.0, min(1.0, float(weight)))
+        current = self.accent_profile
+        self._override_profile = tuple(
+            max(0.0, min(1.0, (1.0 - w) * cur + w * tgt))
+            for cur, tgt in zip(current, target, strict=True)
+        )
+
     def record_step(self, bar: int, step_index: int, strength: float) -> None:
         """Record an onset of `strength` (`0.0..1.0`) at 1-based `bar` and `0..steps_per_bar-1`."""
         if bar < 1:
