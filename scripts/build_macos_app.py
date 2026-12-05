@@ -8,6 +8,7 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -21,10 +22,13 @@ import sys
 import sysconfig
 import tarfile
 import tempfile
+import threading
+import time
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 from jammate.ai.model_manager import resolve_magenta_root
 from jammate.drums.sampler import KIT_FILENAMES
@@ -746,6 +750,159 @@ def _ignore_site_package_entry(entry_name: str) -> bool:
     return any(fnmatch.fnmatch(entry_name, pattern) for pattern in _DEV_PACKAGE_PATTERNS)
 
 
+def copytree_fast(src: Path, dst: Path) -> None:
+    """Copy directory `src` to `dst` using instant APFS CoW clone (`cp -cR`) when available."""
+    if dst.exists() or dst.is_symlink():
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        else:
+            shutil.rmtree(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cp_bin = "/bin/cp"
+    if Path(cp_bin).is_file():
+        res = subprocess.run(
+            [cp_bin, "-cR", str(src), str(dst)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 and dst.exists():
+            return
+    shutil.copytree(src, dst, symlinks=True)
+
+
+def _path_size_bytes(path: Path) -> int:
+    try:
+        if path.is_file():
+            return path.stat().st_size
+        if path.is_dir():
+            total = 0
+            for root, _dirs, files in os.walk(path):
+                for fname in files:
+                    with contextlib.suppress(OSError):
+                        total += (Path(root) / fname).stat().st_size
+            return total
+    except OSError:
+        return 0
+    return 0
+
+
+def _format_progress_bar(current_bytes: int, expected_bytes: int, width: int = 12) -> str:
+    if expected_bytes > 0:
+        ratio = min(1.0, max(0.0, current_bytes / expected_bytes))
+        filled = round(ratio * width)
+        bar = "█" * filled + "░" * (width - filled)
+        cur_mb = current_bytes / (1024.0 * 1024.0)
+        exp_mb = expected_bytes / (1024.0 * 1024.0)
+        return f" [{bar}] {round(ratio * 100):3d}% ({cur_mb:.0f}/{exp_mb:.0f} MB)"
+    if current_bytes > 0:
+        cur_mb = current_bytes / (1024.0 * 1024.0)
+        return f" ({cur_mb:.0f} MB)"
+    return ""
+
+
+class TerminalProgress:
+    """Live step-by-step terminal progress with animated dots, timer, and optional MB bar."""
+
+    def __init__(
+        self,
+        stream: TextIO | None = None,
+        *,
+        force_tty: bool | None = None,
+        tick_seconds: float = 0.25,
+    ) -> None:
+        self._stream = sys.stdout if stream is None else stream
+        self._is_tty = bool(self._stream.isatty()) if force_tty is None else force_tty
+        self._tick_seconds = tick_seconds
+
+    def banner(self, title: str) -> None:
+        line = "─" * max(40, len(title) + 4)
+        self._stream.write(f"\n📦 {title}\n{line}\n")
+        self._stream.flush()
+
+    def info(self, message: str) -> None:
+        self._stream.write(f"  {message}\n")
+        self._stream.flush()
+
+    @contextlib.contextmanager
+    def step(
+        self,
+        index: int,
+        total: int,
+        label: str,
+        *,
+        watch_path: Path | None = None,
+        expected_bytes: int = 0,
+    ) -> Iterator[None]:
+        start_ts = time.monotonic()
+        if not self._is_tty:
+            self._stream.write(f"  [{index}/{total}] {label} ...\n")
+            self._stream.flush()
+            try:
+                yield
+            except BaseException:
+                elapsed = time.monotonic() - start_ts
+                self._stream.write(f"  [{index}/{total}] ✗ {label} (przerwano po {elapsed:.1f}s)\n")
+                self._stream.flush()
+                raise
+            elapsed = time.monotonic() - start_ts
+            self._stream.write(f"  [{index}/{total}] ✓ {label} [{elapsed:.1f}s]\n")
+            self._stream.flush()
+            return
+
+        stop_event = threading.Event()
+        dots_frames = (".  ", ".. ", "...")
+
+        def _render(tick: int) -> None:
+            elapsed = time.monotonic() - start_ts
+            dots = dots_frames[tick % len(dots_frames)]
+            extra = ""
+            if watch_path is not None and watch_path.exists():
+                extra = _format_progress_bar(_path_size_bytes(watch_path), expected_bytes)
+            self._stream.write(f"\r\033[K  [{index}/{total}] {label}{dots}{extra} [{elapsed:.1f}s]")
+            self._stream.flush()
+
+        def _ticker() -> None:
+            tick = 0
+            while not stop_event.is_set():
+                _render(tick)
+                tick += 1
+                stop_event.wait(self._tick_seconds)
+
+        thread = threading.Thread(
+            target=_ticker,
+            name="jammate-build-progress",
+            daemon=False,
+        )
+        thread.start()
+        try:
+            yield
+        except BaseException:
+            stop_event.set()
+            thread.join(timeout=2.0)
+            elapsed = time.monotonic() - start_ts
+            self._stream.write(
+                f"\r\033[K  [{index}/{total}] ✗ {label} (przerwano po {elapsed:.1f}s)\n"
+            )
+            self._stream.flush()
+            raise
+        stop_event.set()
+        thread.join(timeout=2.0)
+        elapsed = time.monotonic() - start_ts
+        self._stream.write(f"\r\033[K  [{index}/{total}] ✓ {label} [{elapsed:.1f}s]\n")
+        self._stream.flush()
+
+
+def _strip_pycache(root: Path) -> None:
+    if not root.is_dir():
+        return
+    for cache_dir in list(root.rglob("__pycache__")):
+        if cache_dir.is_dir():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+    for compiled in list(root.rglob("*.py[co]")):
+        with contextlib.suppress(OSError):
+            compiled.unlink()
+
+
 def bundle_python_runtime(
     resources_dir: Path,
     *,
@@ -797,12 +954,8 @@ def bundle_python_runtime(
                 continue
             dst_entry = sp_dst / entry.name
             if entry.is_dir() and not entry.is_symlink():
-                shutil.copytree(
-                    entry,
-                    dst_entry,
-                    symlinks=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-                )
+                copytree_fast(entry, dst_entry)
+                _strip_pycache(dst_entry)
             else:
                 shutil.copy2(entry, dst_entry, follow_symlinks=False)
 
@@ -946,20 +1099,32 @@ def build_app_bundle(
     github_repo: str = DEFAULT_GITHUB_REPO,
     python_base_dir: Path | None = None,
     site_packages_dir: Path | None = None,
+    progress: TerminalProgress | None = None,
+    step_total: int = 4,
 ) -> Path:
     """Assemble `JamMate.app` in `output_dir` and optionally sign it with `entitlements.plist`."""
-    ensure_app_icon_assets(repo_root)
-    report = validate_packaging_config(repo_root)
-    if not report.ok:
-        raise RuntimeError("Packaging validation failed: " + "; ".join(report.errors))
 
-    resolved_version = (version or read_project_version(repo_root)).strip().lstrip("vV")
-    uv_lock_sha = compute_uv_lock_sha256(repo_root)
+    @contextlib.contextmanager
+    def _maybe_step(idx: int, label: str, *, watch_path: Path | None = None) -> Iterator[None]:
+        if progress is None:
+            yield
+        else:
+            with progress.step(idx, step_total, label, watch_path=watch_path):
+                yield
 
-    cpp_src = repo_root / "src" / "jammate" / "native" / "_jammate_native.cpp"
-    dylib_out = repo_root / "src" / "jammate" / "native" / "_jammate_native.dylib"
-    if cpp_src.is_file() and not dylib_out.is_file():
-        compile_native_extension(cpp_src, dylib_out)
+    with _maybe_step(1, "Sprawdzanie konfiguracji, ikony i silnika C++20 DSP"):
+        ensure_app_icon_assets(repo_root)
+        report = validate_packaging_config(repo_root)
+        if not report.ok:
+            raise RuntimeError("Packaging validation failed: " + "; ".join(report.errors))
+
+        resolved_version = (version or read_project_version(repo_root)).strip().lstrip("vV")
+        uv_lock_sha = compute_uv_lock_sha256(repo_root)
+
+        cpp_src = repo_root / "src" / "jammate" / "native" / "_jammate_native.cpp"
+        dylib_out = repo_root / "src" / "jammate" / "native" / "_jammate_native.dylib"
+        if cpp_src.is_file() and not dylib_out.is_file():
+            compile_native_extension(cpp_src, dylib_out)
 
     app_path = output_dir / APP_BUNDLE_NAME
     if app_path.exists():
@@ -971,84 +1136,92 @@ def build_app_bundle(
     drums_target_dir = resources_dir / "assets" / "drums"
     icon_target_dir = resources_dir / "assets" / "icon"
 
-    macos_dir.mkdir(parents=True, exist_ok=True)
-    drums_target_dir.mkdir(parents=True, exist_ok=True)
-    icon_target_dir.mkdir(parents=True, exist_ok=True)
+    with _maybe_step(2, "Kopiowanie kodu JamMate, sampli perkusyjnych i metadanych"):
+        macos_dir.mkdir(parents=True, exist_ok=True)
+        drums_target_dir.mkdir(parents=True, exist_ok=True)
+        icon_target_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Info.plist (version synced), PkgInfo, entitlements.plist, and JamMate.icns
-    info_data = plistlib.loads((repo_root / "packaging" / "Info.plist").read_bytes())
-    info_data["CFBundleVersion"] = resolved_version
-    info_data["CFBundleShortVersionString"] = resolved_version
-    (contents_dir / "Info.plist").write_bytes(plistlib.dumps(info_data))
-    (contents_dir / "PkgInfo").write_text("APPL????", encoding="utf-8")
-    shutil.copy2(
-        repo_root / "packaging" / "entitlements.plist",
-        resources_dir / "entitlements.plist",
-    )
-    shutil.copy2(repo_root / "packaging" / "JamMate.icns", resources_dir / "JamMate.icns")
-    icon_png = repo_root / "assets" / "icon" / "jammate_icon.png"
-    if icon_png.is_file():
-        shutil.copy2(icon_png, icon_target_dir / "jammate_icon.png")
+        # 1. Info.plist (version synced), PkgInfo, entitlements.plist, and JamMate.icns
+        info_data = plistlib.loads((repo_root / "packaging" / "Info.plist").read_bytes())
+        info_data["CFBundleVersion"] = resolved_version
+        info_data["CFBundleShortVersionString"] = resolved_version
+        (contents_dir / "Info.plist").write_bytes(plistlib.dumps(info_data))
+        (contents_dir / "PkgInfo").write_text("APPL????", encoding="utf-8")
+        shutil.copy2(
+            repo_root / "packaging" / "entitlements.plist",
+            resources_dir / "entitlements.plist",
+        )
+        shutil.copy2(repo_root / "packaging" / "JamMate.icns", resources_dir / "JamMate.icns")
+        icon_png = repo_root / "assets" / "icon" / "jammate_icon.png"
+        if icon_png.is_file():
+            shutil.copy2(icon_png, icon_target_dir / "jammate_icon.png")
 
-    # 2. Bundle drum kit WAVs
-    for filename in KIT_FILENAMES.values():
-        shutil.copy2(repo_root / "assets" / "drums" / filename, drums_target_dir / filename)
+        # 2. Bundle drum kit WAVs
+        for filename in KIT_FILENAMES.values():
+            shutil.copy2(repo_root / "assets" / "drums" / filename, drums_target_dir / filename)
 
-    # 3. Copy jammate package + compiled _jammate_native.dylib into Contents/Resources/jammate
-    shutil.copytree(
-        repo_root / "src" / "jammate",
-        resources_dir / "jammate",
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
+        # 3. Copy jammate package + compiled _jammate_native.dylib into Contents/Resources/jammate
+        shutil.copytree(
+            repo_root / "src" / "jammate",
+            resources_dir / "jammate",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
 
-    # 4. Write build-info.json before codesign so the bundle signature seals it
-    build_info = {
-        "version": resolved_version,
-        "uv_lock_sha256": uv_lock_sha,
-        "standalone": standalone,
-        "github_repo": github_repo,
-    }
-    (resources_dir / BUILD_INFO_FILENAME).write_text(
-        json.dumps(build_info, indent=2) + "\n",
-        encoding="utf-8",
-    )
+        # 4. Write build-info.json before codesign so the bundle signature seals it
+        build_info = {
+            "version": resolved_version,
+            "uv_lock_sha256": uv_lock_sha,
+            "standalone": standalone,
+            "github_repo": github_repo,
+        }
+        (resources_dir / BUILD_INFO_FILENAME).write_text(
+            json.dumps(build_info, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     # 5. Bundle standalone Python + dependencies OR write dev launcher script
     executable_path = macos_dir / EXPECTED_EXECUTABLE
     if standalone:
-        bundle_python_runtime(
-            resources_dir,
-            python_base_dir=python_base_dir,
-            site_packages_dir=site_packages_dir,
-        )
-        compile_macos_launcher(executable_path)
+        with _maybe_step(
+            3,
+            "Bundlowanie Pythona 3.12 + MLX + odchudzonego Qt (PySide6)",
+            watch_path=resources_dir / "python",
+        ):
+            bundle_python_runtime(
+                resources_dir,
+                python_base_dir=python_base_dir,
+                site_packages_dir=site_packages_dir,
+            )
+            compile_macos_launcher(executable_path)
     else:
-        executable_path.write_text(_launcher_script(sys.executable), encoding="utf-8")
-        mode = executable_path.stat().st_mode
-        executable_path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        with _maybe_step(3, "Zapisywanie lekkiego launchera deweloperskiego"):
+            executable_path.write_text(_launcher_script(sys.executable), encoding="utf-8")
+            mode = executable_path.stat().st_mode
+            executable_path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     # 6. Ad-hoc codesign with microphone/audio entitlements (before adding external model symlinks)
-    if sign and shutil.which("codesign") is not None:
-        entitlements_path = repo_root / "packaging" / "entitlements.plist"
-        subprocess.run(
-            [
-                "codesign",
-                "--force",
-                "--deep",
-                "--sign",
-                "-",
-                "--entitlements",
-                str(entitlements_path),
-                str(app_path),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+    with _maybe_step(4, "Podpisywanie JamMate.app (codesign + uprawnienia audio)"):
+        if sign and shutil.which("codesign") is not None:
+            entitlements_path = repo_root / "packaging" / "entitlements.plist"
+            subprocess.run(
+                [
+                    "codesign",
+                    "--force",
+                    "--deep",
+                    "--sign",
+                    "-",
+                    "--entitlements",
+                    str(entitlements_path),
+                    str(app_path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
 
-    # 7. Link or copy Magenta RT2 models (mrt2_small + mrt2_base + resources) into Resources
-    if copy_models or not standalone:
-        _bundle_magenta_models(resources_dir, magenta_root=magenta_root, copy_files=copy_models)
+        # 7. Link or copy Magenta RT2 models (mrt2_small + mrt2_base + resources) into Resources
+        if copy_models or not standalone:
+            _bundle_magenta_models(resources_dir, magenta_root=magenta_root, copy_files=copy_models)
 
     return app_path
 
@@ -1144,14 +1317,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         compile_native_extension(CPP_SOURCE_PATH, DYLIB_PATH)
 
     standalone = not args.dev_launcher
+    ver = (args.version or read_project_version(REPO_ROOT)).strip().lstrip("vV")
+    total_steps = 5 if args.package_release else 4
+    progress = TerminalProgress()
+    progress.banner(
+        f"JamMate v{ver} — Budowanie aplikacji macOS ({'standalone' if standalone else 'dev'})"
+    )
+
     app_path = build_app_bundle(
         args.output_dir,
         repo_root=REPO_ROOT,
         sign=not args.no_sign,
         copy_models=args.copy_models,
         standalone=standalone,
-        version=args.version,
+        version=ver,
         github_repo=args.repo,
+        progress=progress,
+        step_total=total_steps,
     )
     bundle_errors = verify_built_bundle(app_path)
     if bundle_errors:
@@ -1161,13 +1343,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print(f"Built {app_path} ({'standalone' if standalone else 'dev-launcher'})")
     if args.package_release:
-        rel_report = build_release_artifacts(
-            app_path,
-            args.output_dir,
-            repo_root=REPO_ROOT,
-            version=args.version,
-            github_repo=args.repo,
-        )
+        with progress.step(
+            5,
+            total_steps,
+            "Pakowanie archiwów aktualizacji (patch + full + SHA256)",
+            watch_path=args.output_dir / FULL_ARCHIVE_NAME,
+        ):
+            rel_report = build_release_artifacts(
+                app_path,
+                args.output_dir,
+                repo_root=REPO_ROOT,
+                version=ver,
+                github_repo=args.repo,
+            )
         print(f"Packaged release {rel_report.version}:")
         print(f"  Patch:    {rel_report.patch_archive_path}")
         print(f"  Full:     {rel_report.full_archive_path}")

@@ -85,13 +85,13 @@ render: ## Render an offline jam from FILE to OUT (default out.wav), e.g. FILE=t
 	uv run python scripts/render_jam.py "$(FILE)" "$(OUT)" --instrument $(INSTRUMENT) --style $(STYLE) --model-size $(MODEL)
 
 app: ## Build the standalone macOS JamMate.app bundle
-	uv run python scripts/build_macos_app.py
+	PYTHONUNBUFFERED=1 uv run python scripts/build_macos_app.py
 
 installer: ## Build the pendrive macOS .pkg installer (JamMate.app + mrt2_base AI model)
-	uv run python scripts/build_macos_installer.py
+	PYTHONUNBUFFERED=1 uv run python scripts/build_macos_installer.py
 
 release-artifacts: ## Build standalone JamMate.app + fast-patch and full update archives in dist/
-	uv run python scripts/build_macos_app.py --package-release
+	PYTHONUNBUFFERED=1 uv run python scripts/build_macos_app.py --package-release
 
 bump: ## Bump version across pyproject.toml, __init__.py, and Info.plist (VERSION=0.1.1)
 	$(if $(VERSION),,$(error VERSION is required, e.g. make bump VERSION=0.2.1))

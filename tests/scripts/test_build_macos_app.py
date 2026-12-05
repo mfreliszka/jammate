@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import plistlib
 import sys
 import tarfile
+import threading
 from pathlib import Path
 from types import ModuleType
 
@@ -210,3 +212,31 @@ def test_compute_uv_lock_sha256_ignores_jammate_version_only(tmp_path: Path) -> 
 
     assert mod.compute_uv_lock_sha256(lock_v1) == mod.compute_uv_lock_sha256(lock_v2)
     assert mod.compute_uv_lock_sha256(lock_v1) != mod.compute_uv_lock_sha256(lock_dep)
+
+
+def test_terminal_progress_non_tty_and_simulated_tty_clean_shutdown(tmp_path: Path) -> None:
+    mod = _load_build_script()
+
+    non_tty_buf = io.StringIO()
+    prog_plain = mod.TerminalProgress(non_tty_buf, force_tty=False)
+    prog_plain.banner("Test Build")
+    with prog_plain.step(1, 2, "Pierwszy krok"):
+        pass
+    out_plain = non_tty_buf.getvalue()
+    assert "Test Build" in out_plain
+    assert "[1/2] Pierwszy krok ..." in out_plain
+    assert "[1/2] ✓ Pierwszy krok" in out_plain
+
+    tty_buf = io.StringIO()
+    watch_file = tmp_path / "payload.bin"
+    watch_file.write_bytes(b"x" * (2 * 1024 * 1024))
+    prog_tty = mod.TerminalProgress(tty_buf, force_tty=True, tick_seconds=0.05)
+    with prog_tty.step(1, 2, "Klonowanie", watch_path=watch_file, expected_bytes=4 * 1024 * 1024):
+        pass
+    with pytest.raises(RuntimeError, match="boom"), prog_tty.step(2, 2, "Awaria"):
+        raise RuntimeError("boom")
+
+    out_tty = tty_buf.getvalue()
+    assert "[1/2] ✓ Klonowanie" in out_tty
+    assert "[2/2] ✗ Awaria (przerwano po" in out_tty
+    assert [t for t in threading.enumerate() if t.name == "jammate-build-progress"] == []
