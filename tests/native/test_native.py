@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import subprocess
 import time
 import tracemalloc
 
@@ -35,6 +37,15 @@ def test_native_extension_compiles_and_is_available() -> None:
     dylib_path = compile_native_extension()
     assert dylib_path.is_file()
     assert native_available() is True
+
+    otool_out = subprocess.check_output(
+        ["otool", "-arch", "arm64", "-l", str(dylib_path)],
+        text=True,
+    )
+    match = re.search(r"cmd LC_BUILD_VERSION.*?minos\s+(\d+)\.(\d+)", otool_out, re.DOTALL)
+    assert match is not None
+    minos = (int(match.group(1)), int(match.group(2)))
+    assert minos <= (14, 0)
 
 
 @pytest.mark.parametrize(

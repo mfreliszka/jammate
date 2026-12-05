@@ -17,6 +17,7 @@ import plistlib
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -33,7 +34,7 @@ from typing import TextIO
 from jammate import APP_BUNDLE_NAME, APP_DISPLAY_NAME
 from jammate.ai.model_manager import resolve_magenta_root
 from jammate.drums.sampler import KIT_FILENAMES
-from jammate.native.kernels import CPP_SOURCE_PATH, DYLIB_PATH, compile_native_extension
+from jammate.native.kernels import compile_native_extension
 from jammate.updater import (
     BUILD_INFO_FILENAME,
     DEFAULT_GITHUB_REPO,
@@ -48,6 +49,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_BUNDLE_ID = "com.jammate.app"
 EXPECTED_EXECUTABLE = "JamMate"
 EXPECTED_ICON_NAME = "JamMate"
+MACOS_MIN_DEPLOYMENT_TARGET = "14.0"
+MAX_NATIVE_MINOS: tuple[int, int] = (14, 0)
+MAX_BUNDLED_DEPENDENCY_MINOS: tuple[int, int] = (15, 7)
 
 ICONSET_SIZES: tuple[tuple[str, int], ...] = (
     ("icon_16x16.png", 16),
@@ -676,11 +680,12 @@ def compute_uv_lock_sha256(repo_root: Path = REPO_ROOT) -> str | None:
 
 
 def compile_macos_launcher(output_path: Path) -> Path:
-    """Compile the native `arm64` Mach-O launcher binary to `output_path`."""
+    """Compile the native `arm64` Mach-O launcher binary targeting macOS 14.0+."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="jammate_launcher_") as tmp_dir:
         src_path = Path(tmp_dir) / "jammate_launcher.cpp"
         src_path.write_text(MACOS_LAUNCHER_CPP_SOURCE, encoding="utf-8")
+        env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": MACOS_MIN_DEPLOYMENT_TARGET}
         subprocess.run(
             [
                 "clang++",
@@ -688,6 +693,7 @@ def compile_macos_launcher(output_path: Path) -> Path:
                 "-O2",
                 "-arch",
                 "arm64",
+                f"-mmacosx-version-min={MACOS_MIN_DEPLOYMENT_TARGET}",
                 str(src_path),
                 "-o",
                 str(output_path),
@@ -695,10 +701,83 @@ def compile_macos_launcher(output_path: Path) -> Path:
             check=True,
             capture_output=True,
             text=True,
+            env=env,
         )
     mode = output_path.stat().st_mode
     output_path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return output_path
+
+
+_MH_MAGIC_64 = 0xFEEDFACF
+_FAT_MAGIC = 0xCAFEBABE
+_CPU_TYPE_ARM64 = 0x0100000C
+_LC_VERSION_MIN_MACOSX = 0x24
+_LC_BUILD_VERSION = 0x32
+
+
+def _read_arm64_slice_offset(fh: object, file_size: int) -> int | None:
+    """Locate the little-endian `arm64` Mach-O slice offset, or `None` if not arm64 Mach-O."""
+    fh.seek(0)  # type: ignore[attr-defined]
+    head = fh.read(8)  # type: ignore[attr-defined]
+    if len(head) < 8:
+        return None
+    be_magic, count_or_cpu = struct.unpack(">II", head)
+    if be_magic == _FAT_MAGIC:
+        nfat = count_or_cpu
+        for _idx in range(min(nfat, 16)):
+            entry = fh.read(20)  # type: ignore[attr-defined]
+            if len(entry) < 20:
+                return None
+            cputype, _cpusubtype, offset, size, _align = struct.unpack(">IIIII", entry)
+            if cputype == _CPU_TYPE_ARM64 and offset + size <= file_size:
+                return int(offset)
+        return None
+    le_magic, le_cputype = struct.unpack("<II", head)
+    if le_magic == _MH_MAGIC_64 and le_cputype == _CPU_TYPE_ARM64:
+        return 0
+    return None
+
+
+def read_macho_arm64_minos(path: Path) -> tuple[int, int] | None:
+    """Return `(major, minor)` macOS deployment target of an `arm64` Mach-O binary, or `None`."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 32:
+            return None
+        with path.open("rb") as fh:
+            slice_offset = _read_arm64_slice_offset(fh, file_size)
+            if slice_offset is None or slice_offset + 32 > file_size:
+                return None
+            fh.seek(slice_offset)
+            mach_header = fh.read(32)
+            if len(mach_header) < 32:
+                return None
+            magic, cputype, _sub, _ft, ncmds, _scmds, _flg, _res = struct.unpack(
+                "<IIIIIIII", mach_header
+            )
+            if magic != _MH_MAGIC_64 or cputype != _CPU_TYPE_ARM64:
+                return None
+            pos = slice_offset + 32
+            for _ in range(min(ncmds, 512)):
+                if pos + 8 > file_size:
+                    break
+                fh.seek(pos)
+                cmd_hdr = fh.read(8)
+                if len(cmd_hdr) < 8:
+                    break
+                cmd, cmdsize = struct.unpack("<II", cmd_hdr)
+                if cmdsize < 8:
+                    break
+                if cmd == _LC_BUILD_VERSION and cmdsize >= 24 and pos + 24 <= file_size:
+                    _, minos, _sdk, _ntools = struct.unpack("<IIII", fh.read(16))
+                    return ((minos >> 16) & 0xFFFF, (minos >> 8) & 0xFF)
+                if cmd == _LC_VERSION_MIN_MACOSX and cmdsize >= 16 and pos + 16 <= file_size:
+                    ver, _sdk = struct.unpack("<II", fh.read(8))
+                    return ((ver >> 16) & 0xFFFF, (ver >> 8) & 0xFF)
+                pos += cmdsize
+    except OSError:
+        return None
+    return None
 
 
 def _remove_path(path: Path) -> None:
@@ -903,6 +982,96 @@ def _strip_pycache(root: Path) -> None:
             compiled.unlink()
 
 
+def _find_host_specific_wheel_specs(sp_dir: Path) -> list[tuple[Path, str]]:
+    """Return `(dist_info_dir, 'pkg==ver')` for wheels targeting newer macOS than allowed."""
+    matches: list[tuple[Path, str]] = []
+    for wheel_file in sorted(sp_dir.glob("*.dist-info/WHEEL")):
+        exceeds = False
+        for line in wheel_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = re.search(r"macosx_(\d+)_(\d+)", line)
+            if m and (int(m.group(1)), int(m.group(2))) > MAX_BUNDLED_DEPENDENCY_MINOS:
+                exceeds = True
+                break
+        if not exceeds:
+            continue
+
+        dist_info = wheel_file.parent
+        pkg_name = ""
+        pkg_ver = ""
+        meta_file = dist_info / "METADATA"
+        if meta_file.is_file():
+            for line in meta_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not pkg_name and line.startswith("Name:"):
+                    pkg_name = line.partition(":")[2].strip()
+                elif not pkg_ver and line.startswith("Version:"):
+                    pkg_ver = line.partition(":")[2].strip()
+                elif line == "":
+                    break
+        if not pkg_name or not pkg_ver:
+            stem = dist_info.name.removesuffix(".dist-info")
+            parts = stem.rsplit("-", 1)
+            if len(parts) == 2:
+                pkg_name = pkg_name or parts[0]
+                pkg_ver = pkg_ver or parts[1]
+        if pkg_name and pkg_ver:
+            matches.append((dist_info, f"{pkg_name}=={pkg_ver}"))
+    return matches
+
+
+def _retarget_host_specific_wheels(sp_dst: Path) -> tuple[str, ...]:
+    """Replace any bundled wheels targeting macOS > 15.7 with `macosx_14_0_arm64` wheels."""
+    matches = _find_host_specific_wheel_specs(sp_dst)
+    if not matches:
+        return ()
+
+    sp_resolved = sp_dst.resolve()
+    for dist_info_dir, _spec in matches:
+        record_file = dist_info_dir / "RECORD"
+        if record_file.is_file():
+            for line in record_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                rel = line.split(",", 1)[0].strip()
+                if not rel:
+                    continue
+                target = (sp_dst / rel).resolve()
+                if sp_resolved in target.parents and (target.is_file() or target.is_symlink()):
+                    target.unlink()
+        shutil.rmtree(dist_info_dir, ignore_errors=True)
+
+    uv_bin = shutil.which("uv")
+    if uv_bin is None:
+        raise RuntimeError("uv executable not found while retargeting macOS wheels for bundle")
+
+    specs = tuple(spec for _, spec in matches)
+    env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": MACOS_MIN_DEPLOYMENT_TARGET}
+    subprocess.run(
+        [
+            uv_bin,
+            "pip",
+            "install",
+            "--target",
+            str(sp_dst),
+            "--python-platform",
+            "aarch64-apple-darwin",
+            "--reinstall",
+            "--no-deps",
+            "--only-binary",
+            ":all:",
+            *specs,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    _remove_path(sp_dst / "bin")
+    _strip_pycache(sp_dst)
+
+    remaining = _find_host_specific_wheel_specs(sp_dst)
+    if remaining:
+        raise RuntimeError(f"Wheels still exceed macOS {MAX_BUNDLED_DEPENDENCY_MINOS}: {remaining}")
+    return specs
+
+
 def bundle_python_runtime(
     resources_dir: Path,
     *,
@@ -959,6 +1128,7 @@ def bundle_python_runtime(
             else:
                 shutil.copy2(entry, dst_entry, follow_symlinks=False)
 
+    _retarget_host_specific_wheels(sp_dst)
     prune_pyside6_bloat(sp_dst / "PySide6")
     return python_dst
 
@@ -1002,6 +1172,7 @@ def build_release_artifacts(
     with tarfile.open(patch_path, mode="w:gz") as tf:
         patch_rel_items = (
             "Contents/Info.plist",
+            f"Contents/MacOS/{EXPECTED_EXECUTABLE}",
             "Contents/Resources/jammate",
             "Contents/Resources/assets",
             f"Contents/Resources/{BUILD_INFO_FILENAME}",
@@ -1123,7 +1294,7 @@ def build_app_bundle(
 
         cpp_src = repo_root / "src" / "jammate" / "native" / "_jammate_native.cpp"
         dylib_out = repo_root / "src" / "jammate" / "native" / "_jammate_native.dylib"
-        if cpp_src.is_file() and not dylib_out.is_file():
+        if cpp_src.is_file():
             compile_native_extension(cpp_src, dylib_out)
 
     app_path = output_dir / APP_BUNDLE_NAME
@@ -1230,7 +1401,7 @@ def build_app_bundle(
 
 
 def verify_built_bundle(app_path: Path) -> tuple[str, ...]:
-    """Verify the directory structure, plist, icon, executable, and assets of `app_path`."""
+    """Verify structure, plist, icon, executable, assets, and Mach-O deployment targets."""
     errors: list[str] = []
     info_path = app_path / "Contents" / "Info.plist"
     exe_path = app_path / "Contents" / "MacOS" / EXPECTED_EXECUTABLE
@@ -1251,6 +1422,29 @@ def verify_built_bundle(app_path: Path) -> tuple[str, ...]:
             errors.append(f"Missing bundled drum sample: {drums_dir / filename}")
     if not (pkg_dir / "main.py").is_file():
         errors.append(f"Missing bundled package entry point: {pkg_dir / 'main.py'}")
+
+    native_dylib = pkg_dir / "native" / "_jammate_native.dylib"
+    for own_bin in (exe_path, native_dylib):
+        if own_bin.is_file():
+            minos = read_macho_arm64_minos(own_bin)
+            if minos is not None and minos > MAX_NATIVE_MINOS:
+                errors.append(
+                    f"Binary {own_bin.relative_to(app_path)} targets macOS "
+                    f"{minos[0]}.{minos[1]} (> {MAX_NATIVE_MINOS[0]}.{MAX_NATIVE_MINOS[1]})"
+                )
+
+    for dirpath, _dirnames, filenames in os.walk(app_path):
+        for fname in filenames:
+            candidate = Path(dirpath) / fname
+            if candidate.is_symlink():
+                continue
+            minos = read_macho_arm64_minos(candidate)
+            if minos is not None and minos > MAX_BUNDLED_DEPENDENCY_MINOS:
+                errors.append(
+                    f"Bundled Mach-O {candidate.relative_to(app_path)} targets macOS "
+                    f"{minos[0]}.{minos[1]} "
+                    f"(> {MAX_BUNDLED_DEPENDENCY_MINOS[0]}.{MAX_BUNDLED_DEPENDENCY_MINOS[1]})"
+                )
     return tuple(errors)
 
 
@@ -1315,9 +1509,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not report.ok:
         print(format_packaging_report(report), file=sys.stderr)
         return 1
-
-    if CPP_SOURCE_PATH.is_file() and not DYLIB_PATH.is_file():
-        compile_native_extension(CPP_SOURCE_PATH, DYLIB_PATH)
 
     standalone = not args.dev_launcher
     ver = (args.version or read_project_version(REPO_ROOT)).strip().lstrip("vV")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tarfile
 import urllib.error
 from email.message import Message
@@ -162,9 +163,14 @@ def test_stage_release_update_fast_patch_and_full_fallback(tmp_path: Path) -> No
 
     # 1. Build a patch tarball matching lock_v1 -> removes stale_removed_module.py
     patch_src = tmp_path / "patch_src"
+    (patch_src / "Contents" / "MacOS").mkdir(parents=True)
     (patch_src / "Contents" / "Resources" / "jammate").mkdir(parents=True)
     (patch_src / "Contents" / "Resources" / "assets" / "drums").mkdir(parents=True)
     (patch_src / "Contents" / "Info.plist").write_text("<plist>0.2.1</plist>", encoding="utf-8")
+    (patch_src / "Contents" / "MacOS" / "JamMate").write_text(
+        "#!/bin/sh\n# 0.2.1\n",
+        encoding="utf-8",
+    )
     (patch_src / "Contents" / "Resources" / "jammate" / "__init__.py").write_text(
         '__version__ = "0.2.1"\n',
         encoding="utf-8",
@@ -196,7 +202,10 @@ def test_stage_release_update_fast_patch_and_full_fallback(tmp_path: Path) -> No
         staging_root=tmp_path / "staging_patch",
         sign=False,
     )
-    assert (staged_patch_app / "Contents" / "MacOS" / "JamMate").is_file()
+    patched_exe = staged_patch_app / "Contents" / "MacOS" / "JamMate"
+    assert patched_exe.is_file()
+    assert os.access(patched_exe, os.X_OK)
+    assert "# 0.2.1" in patched_exe.read_text(encoding="utf-8")
     assert not (
         staged_patch_app / "Contents" / "Resources" / "jammate" / "stale_removed_module.py"
     ).exists()

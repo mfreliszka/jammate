@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -22,6 +23,7 @@ logger = logging.getLogger(__name__)
 NATIVE_DIR = Path(__file__).resolve().parent
 CPP_SOURCE_PATH = NATIVE_DIR / "_jammate_native.cpp"
 DYLIB_PATH = NATIVE_DIR / "_jammate_native.dylib"
+MACOS_DEPLOYMENT_TARGET = "14.0"
 
 _FLOAT_PTR = ctypes.POINTER(ctypes.c_float)
 _DOUBLE_PTR = ctypes.POINTER(ctypes.c_double)
@@ -34,19 +36,23 @@ def compile_native_extension(
     source_path: Path = CPP_SOURCE_PATH,
     output_path: Path = DYLIB_PATH,
 ) -> Path:
-    """Compile `_jammate_native.cpp` into `_jammate_native.dylib` using `clang++ -std=c++20 -O3`."""
+    """Compile `_jammate_native.cpp` into `_jammate_native.dylib` targeting macOS 14.0 arm64."""
     cmd = [
         "clang++",
         "-std=c++20",
         "-O3",
         "-ffast-math",
         "-fPIC",
+        "-arch",
+        "arm64",
+        f"-mmacosx-version-min={MACOS_DEPLOYMENT_TARGET}",
         "-dynamiclib",
         str(source_path),
         "-o",
         str(output_path),
     ]
-    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": MACOS_DEPLOYMENT_TARGET}
+    subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
     return output_path
 
 

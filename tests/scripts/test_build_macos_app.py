@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import plistlib
+import subprocess
 import sys
 import tarfile
 import threading
@@ -150,8 +151,16 @@ def test_standalone_bundle_prunes_pyside6_compiles_macho_and_packages_release(
     )
     assert mod.verify_built_bundle(app_path) == ()
 
-    exe_bytes = (app_path / "Contents" / "MacOS" / "JamMate").read_bytes()
+    exe_path = app_path / "Contents" / "MacOS" / "JamMate"
+    exe_bytes = exe_path.read_bytes()
     assert exe_bytes[:4] == b"\xcf\xfa\xed\xfe"  # 64-bit Mach-O little-endian magic
+    assert mod.read_macho_arm64_minos(exe_path) == (14, 0)
+
+    native_dylib = (
+        app_path / "Contents" / "Resources" / "jammate" / "native" / "_jammate_native.dylib"
+    )
+    assert native_dylib.is_file()
+    assert mod.read_macho_arm64_minos(native_dylib) == (14, 0)
 
     sp_out = app_path / "Contents" / "Resources" / "python" / "lib" / "python3.12" / "site-packages"
     assert (sp_out / "numpy" / "__init__.py").is_file()
@@ -184,8 +193,96 @@ def test_standalone_bundle_prunes_pyside6_compiles_macho_and_packages_release(
     with tarfile.open(rel.patch_archive_path, "r:gz") as tf:
         names = tf.getnames()
     assert "Contents/Info.plist" in names
+    assert "Contents/MacOS/JamMate" in names
     assert "Contents/Resources/jammate/main.py" in names
     assert not any("PySide6" in n for n in names)
+
+
+def test_verify_built_bundle_rejects_macos26_macho_minos(tmp_path: Path) -> None:
+    mod = _load_build_script()
+    dist_dir = tmp_path / "dist"
+    assert mod.main(["--output-dir", str(dist_dir), "--dev-launcher", "--no-sign"]) == 0
+    app_path = dist_dir / "Frelixon JamMate.app"
+    assert mod.verify_built_bundle(app_path) == ()
+
+    dummy_c = tmp_path / "bad_minos.c"
+    dummy_c.write_text("int jammate_dummy(void) { return 1; }\n", encoding="utf-8")
+    bad_dylib = app_path / "Contents" / "Resources" / "jammate" / "native" / "bad_host_26.dylib"
+    subprocess.run(
+        [
+            "clang",
+            "-arch",
+            "arm64",
+            "-mmacosx-version-min=26.0",
+            "-dynamiclib",
+            str(dummy_c),
+            "-o",
+            str(bad_dylib),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert mod.read_macho_arm64_minos(bad_dylib) == (26, 0)
+    errors = mod.verify_built_bundle(app_path)
+    assert any("26.0" in err for err in errors)
+
+
+def test_retarget_host_specific_wheels_replaces_macos26_wheel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_build_script()
+    sp_dst = tmp_path / "site-packages"
+    dist_info = sp_dst / "mlx-0.31.2.dist-info"
+    lib_dir = sp_dst / "mlx" / "lib"
+    dist_info.mkdir(parents=True)
+    lib_dir.mkdir(parents=True)
+
+    (dist_info / "WHEEL").write_text(
+        "Wheel-Version: 1.0\nTag: cp312-cp312-macosx_26_0_arm64\n",
+        encoding="utf-8",
+    )
+    (dist_info / "METADATA").write_text("Name: mlx\nVersion: 0.31.2\n", encoding="utf-8")
+    (dist_info / "RECORD").write_text("mlx/lib/libmlx.dylib,,\n", encoding="utf-8")
+    (lib_dir / "libmlx.dylib").write_bytes(b"old_26_0")
+
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        check: bool = False,
+        capture_output: bool = False,
+        text: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        assert check is True
+        assert capture_output is True
+        assert text is True
+        calls.append((cmd, dict(env or {})))
+        assert not (lib_dir / "libmlx.dylib").exists()
+        assert not dist_info.exists()
+        dist_info.mkdir(parents=True, exist_ok=True)
+        (dist_info / "WHEEL").write_text(
+            "Wheel-Version: 1.0\nTag: cp312-cp312-macosx_14_0_arm64\n",
+            encoding="utf-8",
+        )
+        (lib_dir / "libmlx.dylib").write_bytes(b"portable_14_0")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/local/bin/uv")
+    monkeypatch.setattr(mod.subprocess, "run", _fake_run)
+
+    retargeted = mod._retarget_host_specific_wheels(sp_dst)
+    assert retargeted == ("mlx==0.31.2",)
+    assert len(calls) == 1
+    cmd, env = calls[0]
+    assert "--target" in cmd and str(sp_dst) in cmd
+    assert "--python-platform" in cmd and "aarch64-apple-darwin" in cmd
+    assert "mlx==0.31.2" in cmd
+    assert env["MACOSX_DEPLOYMENT_TARGET"] == "14.0"
+    assert (lib_dir / "libmlx.dylib").read_bytes() == b"portable_14_0"
 
 
 def test_compute_uv_lock_sha256_ignores_jammate_version_only(tmp_path: Path) -> None:

@@ -15,6 +15,7 @@ DURATION   ?=
 PROMPT     ?= stoner rock
 VERSION    ?=
 RT_BUDGET_US ?= 150
+export MACOSX_DEPLOYMENT_TARGET ?= 14.0
 
 .DEFAULT_GOAL := help
 .PHONY: help sync test lint format typecheck audit-rt eval check devices gui run capture analyze render app installer release-artifacts bump mrt-check clean
@@ -31,7 +32,7 @@ help: ## Show this help
 	@echo "  FILE=$(FILE)  OUT=$(OUT)  DURATION=$(DURATION)  PROMPT=$(PROMPT)"
 
 sync: ## Install / update the environment (uv sync)
-	uv sync
+	MACOSX_DEPLOYMENT_TARGET=14.0 uv sync
 
 test: ## Run the unit tests (no hardware needed)
 	uv run pytest

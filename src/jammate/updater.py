@@ -448,6 +448,15 @@ def _apply_patch_overlay(staged_app: Path, patch_extract_dir: Path) -> None:
     if info_plist.is_file():
         shutil.copy2(info_plist, dst_contents / "Info.plist")
 
+    launcher_src = src_contents / "MacOS" / "JamMate"
+    if launcher_src.is_file():
+        dst_macos = dst_contents / "MacOS"
+        dst_macos.mkdir(parents=True, exist_ok=True)
+        launcher_dst = dst_macos / "JamMate"
+        shutil.copy2(launcher_src, launcher_dst)
+        mode = launcher_dst.stat().st_mode
+        launcher_dst.chmod(mode | 0o755)
+
     for dir_name in ("jammate", "assets"):
         src_dir = src_resources / dir_name
         if src_dir.is_dir():
