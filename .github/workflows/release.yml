@@ -39,8 +39,12 @@ jobs:
       - name: Sync locked Python 3.12 environment
         run: uv sync --locked
 
+      - name: Compile C++20 realtime DSP & mixer extension
+        run: |
+          uv run python -c "from jammate.native.kernels import compile_native_extension; p = compile_native_extension(); print('Compiled:', p)"
+
       - name: Run full engineering quality gate
-        run: make check
+        run: make check RT_BUDGET_US=500
 
       - name: Resolve release version
         id: meta

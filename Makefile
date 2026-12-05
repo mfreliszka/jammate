@@ -14,6 +14,7 @@ OUT        ?= out.wav
 DURATION   ?=
 PROMPT     ?= stoner rock
 VERSION    ?=
+RT_BUDGET_US ?= 150
 
 .DEFAULT_GOAL := help
 .PHONY: help sync test lint format typecheck audit-rt eval check devices gui run capture analyze render app installer release-artifacts bump mrt-check clean
@@ -47,7 +48,7 @@ typecheck: ## Static type check with Pyright
 
 audit-rt: ## Run AST architecture & 128-frame realtime callback audit
 	uv run python .agents/skills/pre-review-gate/scripts/check_architecture.py
-	uv run python .agents/skills/realtime-audio-audit/scripts/audit_realtime_safety.py
+	uv run python .agents/skills/realtime-audio-audit/scripts/audit_realtime_safety.py --budget-us $(RT_BUDGET_US)
 
 eval: ## Run offline accompaniment quality scorecard on recorded guitar fixture
 	uv run python .agents/skills/accompaniment-eval/scripts/eval_accompaniment.py --style stoner_rock --backend groove
@@ -57,7 +58,7 @@ check: ## Full engineering gate: lint, format, pyright, realtime audit, and test
 	uv run ruff format --check .
 	uv run pyright
 	uv run python .agents/skills/pre-review-gate/scripts/check_architecture.py
-	uv run python .agents/skills/realtime-audio-audit/scripts/audit_realtime_safety.py
+	uv run python .agents/skills/realtime-audio-audit/scripts/audit_realtime_safety.py --budget-us $(RT_BUDGET_US)
 	QT_QPA_PLATFORM=offscreen uv run pytest
 
 devices: ## List audio devices and what INPUT/OUTPUT select
